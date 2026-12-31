@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <DiskArbitration/DiskArbitration.h>
 
+#include "album_core.hpp"
 #include "i18n.hpp"
 #include "oc_core.hpp"
 #include "save_vault.hpp"
@@ -188,7 +189,14 @@ NSString* mod_type_string(const switchkit::ModEntry& m, switchkit::Lang lang) {
 @property (nonatomic, strong) NSTableView* saveTable;
 @property (nonatomic, strong) NSTextField* saveStatusLabel;
 
-@property (nonatomic, strong) NSTextField* albumInfoLabel;
+@property (nonatomic, strong) NSButton* albumSyncBtn;
+@property (nonatomic, strong) NSButton* albumCopyBtn;
+@property (nonatomic, strong) NSButton* albumRenameBtn;
+@property (nonatomic, strong) NSButton* albumOpenBtn;
+@property (nonatomic, strong) NSTableView* albumTable;
+@property (nonatomic, strong) NSImageView* albumPreview;
+@property (nonatomic, strong) NSTextField* albumStatusLabel;
+
 @property (nonatomic, strong) NSTextField* audioInfoLabel;
 
 @property (nonatomic, strong) NSPopUpButton* ocModelPopup;
@@ -242,6 +250,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     std::string _ocLoadedSdPath;
     std::vector<switchkit::SaveEntry> _sdSaves;
     std::vector<switchkit::SaveEntry> _vaultSaves;
+    std::unordered_map<std::string, std::string> _albumHashMap;
+    std::vector<switchkit::AlbumItem> _albumItems;
 }
 
 - (NSString*)tr:(const char*)ru en:(const char*)en {
@@ -271,6 +281,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     [self loadLanguagePreference];
     _workerQueue = dispatch_queue_create("local.kai.switchkit.worker", DISPATCH_QUEUE_SERIAL);
     _titleDb.load_cache(switchkit::default_titledb_cache_path());
+    _albumHashMap = switchkit::load_album_hash_map(switchkit::default_album_map_path());
 
     [self setupMenuBar];
     [self setupDiskArbitration];
@@ -447,6 +458,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
         std::string ocErr;
         std::vector<switchkit::SaveEntry> sdSaves;
         std::vector<switchkit::SaveEntry> vaultSaves = switchkit::scan_vault_snapshots(switchkit::default_save_vault_root());
+        std::vector<switchkit::AlbumItem> albumItems;
+        auto hmapCopy = self->_albumHashMap;
         if (sd.valid()) {
             mods = switchkit::scan_mods(sd.mount_path, self->_titleDb);
             ocFiles = switchkit::detect_oc_configs(sd.mount_path);
@@ -454,12 +467,14 @@ static void da_disk_callback(DADiskRef disk, void* context);
                 ocCfg = switchkit::load_oc_config(ocFiles[0].path, self->_titleDb, ocErr);
             }
             sdSaves = switchkit::scan_jksv_backups(sd.mount_path);
+            albumItems = switchkit::scan_album_media(sd.mount_path, hmapCopy);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_sd = std::move(sd);
             self->_mods = std::move(mods);
             self->_sdSaves = std::move(sdSaves);
             self->_vaultSaves = std::move(vaultSaves);
+            self->_albumItems = std::move(albumItems);
             if (!self->_sd.valid()) {
                 self->_ocFiles.clear();
                 self->_ocConfig = switchkit::OcConfig{};
@@ -507,11 +522,11 @@ static void da_disk_callback(DADiskRef disk, void* context);
     [self buildSaveTabView:saveTab.view];
     [self.tabView addTabViewItem:saveTab];
 
-    self.albumInfoLabel = [self addPlaceholderTab:self.tabView
-                                       identifier:@"album"
-                                            label:@"Альбом"
-                                           branch:@"feat/album-sync"
-                                      description:@"Выгрузка скриншотов и клипов из Nintendo/Album с расшифровкой Title ID и раскладкой по папкам игр."];
+    // Tab 3: Album
+    NSTabViewItem* albumTab = [[NSTabViewItem alloc] initWithIdentifier:@"album"];
+    [self buildAlbumTabView:albumTab.view];
+    [self.tabView addTabViewItem:albumTab];
+
     NSTabViewItem* ocTab = [[NSTabViewItem alloc] initWithIdentifier:@"oc"];
     [self buildOcTabView:ocTab.view];
     [self.tabView addTabViewItem:ocTab];
@@ -741,6 +756,21 @@ static void da_disk_callback(DADiskRef disk, void* context);
         [self reloadSaveUI];
     }
 
+    if (self.albumSyncBtn) {
+        self.albumSyncBtn.title = [self tr:"Синхронизировать в Pictures" en:"Sync to Pictures"];
+        self.albumCopyBtn.title = [self tr:"Копировать в буфер" en:"Copy to Clipboard"];
+        self.albumRenameBtn.title = [self tr:"Задать имя игры..." en:"Set Game Name..."];
+        self.albumOpenBtn.title = [self tr:"Открыть папку" en:"Open Folder"];
+        NSArray<NSTableColumn*>* aCols = self.albumTable.tableColumns;
+        if (aCols.count >= 4) {
+            aCols[0].title = [self tr:"Дата" en:"Date"];
+            aCols[1].title = [self tr:"Игра" en:"Game"];
+            aCols[2].title = [self tr:"Тип" en:"Type"];
+            aCols[3].title = [self tr:"Размер" en:"Size"];
+        }
+        [self reloadAlbumUI];
+    }
+
     if (self.ocAddButton) {
         self.ocAddButton.title = [self tr:"+ Добавить" en:"+ Add"];
         self.ocDeleteButton.title = [self tr:"Удалить" en:"Delete"];
@@ -797,10 +827,6 @@ static void da_disk_callback(DADiskRef disk, void* context);
                                              en:"Waiting for Switch SD..."];
     }
 
-    self.albumInfoLabel.stringValue = _sd.valid()
-        ? (_sd.has_album ? [self tr:"Статус на SD: найдена папка Nintendo/Album" en:"SD status: Nintendo/Album found"]
-                         : [self tr:"Статус на SD: папка Nintendo/Album не найдена" en:"SD status: Nintendo/Album not found"])
-        : [self tr:"Статус на SD: карта не подключена" en:"SD status: card not connected"];
     self.audioInfoLabel.stringValue = [self tr:"Статус на Mac: ожидание реализации аудио-моста"
                                             en:"Mac status: waiting for audio bridge implementation"];
 
@@ -808,6 +834,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     NSInteger sel = self.modsTable.selectedRow;
     self.revealButton.enabled = (_sd.valid() && !_busy && sel >= 0 && static_cast<size_t>(sel) < _mods.size());
     [self reloadSaveUI];
+    [self reloadAlbumUI];
     [self reloadOcUI];
 }
 
@@ -818,6 +845,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.dropZone = nil;
     self.modsTable = nil;
     self.saveTable = nil;
+    self.albumTable = nil;
+    self.albumPreview = nil;
     self.ocTable = nil;
 }
 
@@ -1185,6 +1214,201 @@ static void da_disk_callback(DADiskRef disk, void* context);
 - (void)saveOpenVaultFinder:(id)sender {
     (void)sender;
     std::string root = switchkit::default_save_vault_root();
+    NSString* nsRoot = [NSString stringWithUTF8String:root.c_str()];
+    [[NSFileManager defaultManager] createDirectoryAtPath:nsRoot
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:nsRoot]];
+}
+
+- (void)buildAlbumTabView:(NSView*)root {
+    self.albumSyncBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(albumSyncAll:)];
+    self.albumCopyBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(albumCopyToClipboard:)];
+    self.albumRenameBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(albumRenameGame:)];
+    self.albumOpenBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(albumOpenFinder:)];
+    for (NSButton* b in @[self.albumSyncBtn, self.albumCopyBtn, self.albumRenameBtn, self.albumOpenBtn]) {
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+    }
+
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.albumTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
+    self.albumTable.dataSource = self;
+    self.albumTable.delegate = self;
+    self.albumTable.usesAlternatingRowBackgroundColors = YES;
+    self.albumTable.rowHeight = 22.0;
+
+    NSTableColumn* cDate = [[NSTableColumn alloc] initWithIdentifier:@"al_date"];
+    cDate.width = 125.0;
+    NSTableColumn* cGame = [[NSTableColumn alloc] initWithIdentifier:@"al_game"];
+    cGame.width = 135.0;
+    NSTableColumn* cType = [[NSTableColumn alloc] initWithIdentifier:@"al_type"];
+    cType.width = 50.0;
+    NSTableColumn* cSize = [[NSTableColumn alloc] initWithIdentifier:@"al_size"];
+    cSize.width = 65.0;
+    [self.albumTable addTableColumn:cDate];
+    [self.albumTable addTableColumn:cGame];
+    [self.albumTable addTableColumn:cType];
+    [self.albumTable addTableColumn:cSize];
+    scroll.documentView = self.albumTable;
+
+    self.albumPreview = [[NSImageView alloc] initWithFrame:NSZeroRect];
+    self.albumPreview.imageScaling = NSImageScaleProportionallyUpOrDown;
+    self.albumPreview.imageFrameStyle = NSImageFrameGrayBezel;
+    self.albumPreview.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.albumStatusLabel = [NSTextField labelWithString:@""];
+    self.albumStatusLabel.font = [NSFont systemFontOfSize:11.5];
+    self.albumStatusLabel.textColor = [NSColor secondaryLabelColor];
+    self.albumStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.albumStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [root addSubview:self.albumSyncBtn];
+    [root addSubview:self.albumCopyBtn];
+    [root addSubview:self.albumRenameBtn];
+    [root addSubview:self.albumOpenBtn];
+    [root addSubview:scroll];
+    [root addSubview:self.albumPreview];
+    [root addSubview:self.albumStatusLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.albumSyncBtn.topAnchor constraintEqualToAnchor:root.topAnchor constant:12.0],
+        [self.albumSyncBtn.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+
+        [self.albumCopyBtn.centerYAnchor constraintEqualToAnchor:self.albumSyncBtn.centerYAnchor],
+        [self.albumCopyBtn.leadingAnchor constraintEqualToAnchor:self.albumSyncBtn.trailingAnchor constant:8.0],
+
+        [self.albumRenameBtn.centerYAnchor constraintEqualToAnchor:self.albumSyncBtn.centerYAnchor],
+        [self.albumRenameBtn.leadingAnchor constraintEqualToAnchor:self.albumCopyBtn.trailingAnchor constant:8.0],
+
+        [self.albumOpenBtn.centerYAnchor constraintEqualToAnchor:self.albumSyncBtn.centerYAnchor],
+        [self.albumOpenBtn.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+
+        [scroll.topAnchor constraintEqualToAnchor:self.albumSyncBtn.bottomAnchor constant:10.0],
+        [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.albumStatusLabel.topAnchor constant:-8.0],
+        [scroll.widthAnchor constraintEqualToConstant:400.0],
+
+        [self.albumPreview.topAnchor constraintEqualToAnchor:scroll.topAnchor],
+        [self.albumPreview.leadingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:12.0],
+        [self.albumPreview.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+        [self.albumPreview.bottomAnchor constraintEqualToAnchor:scroll.bottomAnchor],
+
+        [self.albumStatusLabel.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+        [self.albumStatusLabel.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+        [self.albumStatusLabel.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-10.0],
+    ]];
+}
+
+- (void)reloadAlbumUI {
+    if (!self.albumTable) return;
+    self.albumSyncBtn.enabled = _sd.valid() && !_albumItems.empty() && !_busy;
+    NSInteger sel = self.albumTable.selectedRow;
+    BOOL validSel = (sel >= 0 && static_cast<size_t>(sel) < _albumItems.size());
+    self.albumCopyBtn.enabled = validSel && !_albumItems[static_cast<size_t>(sel)].is_video;
+    self.albumRenameBtn.enabled = validSel && !_albumItems[static_cast<size_t>(sel)].game_hash.empty();
+
+    if (self.albumStatusLabel.stringValue.length == 0) {
+        self.albumStatusLabel.stringValue = [NSString stringWithFormat:[self tr:"Найдено медиафайлов (emuMMC + sysMMC): %zu"
+                                                                             en:"Media items found (emuMMC + sysMMC): %zu"],
+                                             _albumItems.size()];
+    }
+    [self.albumTable reloadData];
+    [self updateAlbumPreview];
+}
+
+- (void)updateAlbumPreview {
+    if (!self.albumPreview) return;
+    NSInteger sel = self.albumTable.selectedRow;
+    if (sel < 0 || static_cast<size_t>(sel) >= _albumItems.size()) {
+        self.albumPreview.image = nil;
+        return;
+    }
+    const switchkit::AlbumItem& it = _albumItems[static_cast<size_t>(sel)];
+    self.albumCopyBtn.enabled = !it.is_video;
+    self.albumRenameBtn.enabled = !it.game_hash.empty();
+    if (it.is_video) {
+        self.albumPreview.image = nil;
+        self.albumStatusLabel.stringValue = [NSString stringWithFormat:@"MP4: %s (%@)",
+                                             it.filename.c_str(), format_size(it.size_bytes, _lang)];
+    } else {
+        NSString* p = [NSString stringWithUTF8String:it.path.c_str()];
+        self.albumPreview.image = [[NSImage alloc] initWithContentsOfFile:p];
+    }
+}
+
+- (void)albumSyncAll:(id)sender {
+    (void)sender;
+    if (!_sd.valid() || _albumItems.empty() || _busy) return;
+    _busy = YES;
+    auto itemsCopy = _albumItems;
+    self.albumStatusLabel.stringValue = [self tr:"Синхронизация альбома в ~/Pictures/Switch..."
+                                              en:"Syncing album to ~/Pictures/Switch..."];
+    [self reloadAlbumUI];
+
+    dispatch_async(_workerQueue, ^{
+        switchkit::AlbumSyncReport rep = switchkit::sync_album_to_mac(itemsCopy, switchkit::default_album_dest_root());
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_busy = NO;
+            self.albumStatusLabel.stringValue = rep.error.empty()
+                ? [NSString stringWithFormat:[self tr:"Выгружено: %zu (%@), пропущено: %zu"
+                                                      en:"Synced: %zu (%@), skipped existing: %zu"],
+                   rep.copied, format_size(rep.bytes_copied, self->_lang), rep.skipped]
+                : [NSString stringWithUTF8String:rep.error.c_str()];
+            [self reloadAlbumUI];
+        });
+    });
+}
+
+- (void)albumCopyToClipboard:(id)sender {
+    (void)sender;
+    NSInteger sel = self.albumTable.selectedRow;
+    if (sel < 0 || static_cast<size_t>(sel) >= _albumItems.size()) return;
+    const switchkit::AlbumItem& it = _albumItems[static_cast<size_t>(sel)];
+    if (it.is_video) return;
+    NSImage* img = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:it.path.c_str()]];
+    if (!img) return;
+    NSPasteboard* pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb writeObjects:@[img]];
+    self.albumStatusLabel.stringValue = [self tr:"Скриншот скопирован в буфер обмена."
+                                              en:"Screenshot copied to clipboard."];
+}
+
+- (void)albumRenameGame:(id)sender {
+    (void)sender;
+    NSInteger sel = self.albumTable.selectedRow;
+    if (sel < 0 || static_cast<size_t>(sel) >= _albumItems.size()) return;
+    const switchkit::AlbumItem& it = _albumItems[static_cast<size_t>(sel)];
+    if (it.game_hash.empty()) return;
+
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = [self tr:"Имя игры для хеша альбома" en:"Game Name for Album Hash"];
+    alert.informativeText = [NSString stringWithFormat:@"%s (%s)",
+                             [self tr:"Хеш:" en:"Hash:"].UTF8String, it.game_hash.c_str()];
+    [alert addButtonWithTitle:[self tr:"Сохранить" en:"Save"]];
+    [alert addButtonWithTitle:[self tr:"Отмена" en:"Cancel"]];
+
+    NSTextField* input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    input.stringValue = [NSString stringWithUTF8String:it.game_label.c_str()];
+    alert.accessoryView = input;
+
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    std::string newName = input.stringValue.UTF8String;
+    if (newName.empty()) return;
+
+    _albumHashMap[it.game_hash] = newName;
+    switchkit::save_album_hash_map(switchkit::default_album_map_path(), _albumHashMap);
+    [self refreshSdStateAsyncWithMessage:nil];
+}
+
+- (void)albumOpenFinder:(id)sender {
+    (void)sender;
+    std::string root = switchkit::default_album_dest_root();
     NSString* nsRoot = [NSString stringWithUTF8String:root.c_str()];
     [[NSFileManager defaultManager] createDirectoryAtPath:nsRoot
                               withIntermediateDirectories:YES
@@ -1650,10 +1874,36 @@ static void da_disk_callback(DADiskRef disk, void* context);
     if (tableView == self.saveTable) {
         return static_cast<NSInteger>([self activeSaveList].size());
     }
+    if (tableView == self.albumTable) {
+        return static_cast<NSInteger>(_albumItems.size());
+    }
     return static_cast<NSInteger>(_mods.size());
 }
 
 - (NSView*)tableView:(NSTableView*)tableView viewForTableColumn:(NSTableColumn*)tableColumn row:(NSInteger)row {
+    if (tableView == self.albumTable) {
+        if (row < 0 || static_cast<size_t>(row) >= _albumItems.size()) return nil;
+        const switchkit::AlbumItem& a = _albumItems[static_cast<size_t>(row)];
+        NSTextField* tf = [tableView makeViewWithIdentifier:@"altxt" owner:self];
+        if (!tf) {
+            tf = [NSTextField labelWithString:@""];
+            tf.identifier = @"altxt";
+            tf.lineBreakMode = NSLineBreakByTruncatingTail;
+            tf.font = [NSFont systemFontOfSize:11.5];
+        }
+        NSString* cid = tableColumn.identifier;
+        if ([cid isEqualToString:@"al_date"]) {
+            tf.stringValue = [NSString stringWithUTF8String:a.date_str.c_str()];
+        } else if ([cid isEqualToString:@"al_game"]) {
+            tf.stringValue = [NSString stringWithUTF8String:a.game_label.c_str()];
+        } else if ([cid isEqualToString:@"al_type"]) {
+            tf.stringValue = a.is_video ? @"MP4" : @"JPG";
+        } else if ([cid isEqualToString:@"al_size"]) {
+            tf.stringValue = format_size(a.size_bytes, _lang);
+        }
+        return tf;
+    }
+
     if (tableView == self.saveTable) {
         const auto& list = [self activeSaveList];
         if (row < 0 || static_cast<size_t>(row) >= list.size()) return nil;
@@ -1752,6 +2002,10 @@ static void da_disk_callback(DADiskRef disk, void* context);
         BOOL onVault = (self.saveSourceSeg.selectedSegment == 1);
         const auto& list = [self activeSaveList];
         self.saveRestoreBtn.enabled = (onVault && _sd.valid() && !_busy && srow >= 0 && static_cast<size_t>(srow) < list.size());
+        return;
+    }
+    if (tv == self.albumTable) {
+        [self updateAlbumPreview];
         return;
     }
     NSInteger row = self.modsTable.selectedRow;

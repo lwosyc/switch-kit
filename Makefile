@@ -9,6 +9,7 @@ BIN := $(APP_DIR)/Contents/MacOS/$(APP_NAME)
 TEST_BIN := build/test_sd_core
 TEST_OC_BIN := build/test_oc_core
 TEST_SAVE_BIN := build/test_save_vault
+TEST_ALBUM_BIN := build/test_album_core
 
 .PHONY: all app test install clean
 
@@ -20,8 +21,9 @@ app:
 	$(CXX) $(CXXFLAGS) -c src/sd_core.cpp -o build/sd_core.o
 	$(CXX) $(CXXFLAGS) -c src/oc_core.cpp -o build/oc_core.o
 	$(CXX) $(CXXFLAGS) -c src/save_vault.cpp -o build/save_vault.o
+	$(CXX) $(CXXFLAGS) -c src/album_core.cpp -o build/album_core.o
 	$(CXX) $(OBJCXXFLAGS) -c src/main.mm -o build/main.o
-	$(CXX) $(OBJCXXFLAGS) build/title_db.o build/sd_core.o build/oc_core.o build/save_vault.o build/main.o $(FRAMEWORKS) -o "$(BIN)"
+	$(CXX) $(OBJCXXFLAGS) build/title_db.o build/sd_core.o build/oc_core.o build/save_vault.o build/album_core.o build/main.o $(FRAMEWORKS) -o "$(BIN)"
 	cp Info.plist "$(APP_DIR)/Contents/Info.plist"
 	codesign --force --deep --sign - "$(APP_DIR)"
 
@@ -33,6 +35,8 @@ test:
 	"./$(TEST_OC_BIN)"
 	$(CXX) $(CXXFLAGS) -Isrc src/save_vault.cpp tests/test_save_vault.cpp -o "$(TEST_SAVE_BIN)"
 	"./$(TEST_SAVE_BIN)"
+	$(CXX) $(CXXFLAGS) -Isrc src/album_core.cpp tests/test_album_core.cpp -o "$(TEST_ALBUM_BIN)"
+	"./$(TEST_ALBUM_BIN)"
 
 install: app
 	rm -rf "/Applications/$(APP_NAME).app"
