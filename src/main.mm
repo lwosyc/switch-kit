@@ -63,6 +63,8 @@ NSString* format_size(uint64_t bytes) {
 NSString* mod_type_string(const switchkit::ModEntry& m) {
     NSMutableArray<NSString*>* parts = [NSMutableArray array];
     if (m.is_sysmodule) [parts addObject:@"Sysmodule"];
+    else if (m.is_hos_applet) [parts addObject:@"Тема HOS"];
+    else if (m.is_forwarder) [parts addObject:@"Forwarder"];
     if (m.has_romfs) [parts addObject:@"RomFS"];
     if (m.has_exefs) [parts addObject:@"ExeFS"];
     if (m.has_cheats) [parts addObject:@"Cheats"];
@@ -162,6 +164,7 @@ NSString* mod_type_string(const switchkit::ModEntry& m) {
 @property (nonatomic, strong) NSButton* cleanButton;
 @property (nonatomic, strong) NSButton* ejectButton;
 @property (nonatomic, strong) NSButton* installButton;
+@property (nonatomic, strong) NSButton* revealButton;
 @property (nonatomic, strong) NSTableView* modsTable;
 
 @property (nonatomic, strong) NSTextField* jksvInfoLabel;
@@ -408,19 +411,26 @@ static void da_disk_callback(DADiskRef disk, void* context);
 - (void)buildSdTabView:(NSView*)root {
     self.headerLabel = [NSTextField labelWithString:@"SD не подключена"];
     self.headerLabel.font = [NSFont boldSystemFontOfSize:13.0];
+    self.headerLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.headerLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
     self.headerLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSButton* refreshBtn = [NSButton buttonWithTitle:@"Обновить" target:self action:@selector(refreshButtonAction:)];
     refreshBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.installButton = [NSButton buttonWithTitle:@"+ Установить мод..." target:self action:@selector(pickAndInstallMod:)];
+    self.installButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.revealButton = [NSButton buttonWithTitle:@"Показать в Finder" target:self action:@selector(revealModInFinder:)];
+    self.revealButton.enabled = NO;
+    self.revealButton.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.cleanButton = [NSButton buttonWithTitle:@"Очистить ._*" target:self action:@selector(cleanJunkAction:)];
     self.cleanButton.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.ejectButton = [NSButton buttonWithTitle:@"Извлечь SD" target:self action:@selector(ejectSdAction:)];
     self.ejectButton.translatesAutoresizingMaskIntoConstraints = NO;
-
-    self.installButton = [NSButton buttonWithTitle:@"+ Установить мод..." target:self action:@selector(pickAndInstallMod:)];
-    self.installButton.translatesAutoresizingMaskIntoConstraints = NO;
 
     DropZoneView* dropZone = [[DropZoneView alloc] initWithFrame:NSZeroRect];
     dropZone.delegate = self;
@@ -473,13 +483,17 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.footerLabel = [NSTextField labelWithString:@"Готово."];
     self.footerLabel.font = [NSFont systemFontOfSize:11.5];
     self.footerLabel.textColor = [NSColor secondaryLabelColor];
+    self.footerLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.footerLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
     self.footerLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
     [root addSubview:self.headerLabel];
     [root addSubview:refreshBtn];
+    [root addSubview:self.installButton];
+    [root addSubview:self.revealButton];
     [root addSubview:self.cleanButton];
     [root addSubview:self.ejectButton];
-    [root addSubview:self.installButton];
     [root addSubview:dropZone];
     [root addSubview:scroll];
     [root addSubview:self.footerLabel];
@@ -487,20 +501,24 @@ static void da_disk_callback(DADiskRef disk, void* context);
     [NSLayoutConstraint activateConstraints:@[
         [self.headerLabel.topAnchor constraintEqualToAnchor:root.topAnchor constant:12.0],
         [self.headerLabel.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
-
-        [self.ejectButton.centerYAnchor constraintEqualToAnchor:self.headerLabel.centerYAnchor],
-        [self.ejectButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
-
-        [self.cleanButton.centerYAnchor constraintEqualToAnchor:self.headerLabel.centerYAnchor],
-        [self.cleanButton.trailingAnchor constraintEqualToAnchor:self.ejectButton.leadingAnchor constant:-8.0],
+        [self.headerLabel.trailingAnchor constraintLessThanOrEqualToAnchor:refreshBtn.leadingAnchor constant:-10.0],
 
         [refreshBtn.centerYAnchor constraintEqualToAnchor:self.headerLabel.centerYAnchor],
-        [refreshBtn.trailingAnchor constraintEqualToAnchor:self.cleanButton.leadingAnchor constant:-8.0],
+        [refreshBtn.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
 
-        [self.installButton.centerYAnchor constraintEqualToAnchor:self.headerLabel.centerYAnchor],
-        [self.installButton.trailingAnchor constraintEqualToAnchor:refreshBtn.leadingAnchor constant:-8.0],
+        [self.installButton.topAnchor constraintEqualToAnchor:self.headerLabel.bottomAnchor constant:10.0],
+        [self.installButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
 
-        [dropZone.topAnchor constraintEqualToAnchor:self.headerLabel.bottomAnchor constant:12.0],
+        [self.revealButton.centerYAnchor constraintEqualToAnchor:self.installButton.centerYAnchor],
+        [self.revealButton.leadingAnchor constraintEqualToAnchor:self.installButton.trailingAnchor constant:8.0],
+
+        [self.ejectButton.centerYAnchor constraintEqualToAnchor:self.installButton.centerYAnchor],
+        [self.ejectButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+
+        [self.cleanButton.centerYAnchor constraintEqualToAnchor:self.installButton.centerYAnchor],
+        [self.cleanButton.trailingAnchor constraintEqualToAnchor:self.ejectButton.leadingAnchor constant:-8.0],
+
+        [dropZone.topAnchor constraintEqualToAnchor:self.installButton.bottomAnchor constant:10.0],
         [dropZone.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
         [dropZone.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
         [dropZone.heightAnchor constraintEqualToConstant:48.0],
@@ -555,6 +573,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.audioInfoLabel.stringValue = @"Статус на Mac: ожидание реализации аудио-моста";
 
     [self.modsTable reloadData];
+    NSInteger sel = self.modsTable.selectedRow;
+    self.revealButton.enabled = (_sd.valid() && !_busy && sel >= 0 && static_cast<size_t>(sel) < _mods.size());
 }
 
 - (void)windowWillClose:(NSNotification*)notification {
@@ -769,6 +789,30 @@ static void da_disk_callback(DADiskRef disk, void* context);
         tf.font = [NSFont systemFontOfSize:12.0];
     }
     return tf;
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification*)notification {
+    (void)notification;
+    NSInteger row = self.modsTable.selectedRow;
+    BOOL validRow = (_sd.valid() && row >= 0 && static_cast<size_t>(row) < _mods.size());
+    self.revealButton.enabled = validRow && !_busy;
+    if (validRow) {
+        const switchkit::ModEntry& m = _mods[static_cast<size_t>(row)];
+        NSString* summary = m.summary.empty()
+            ? @"пусто"
+            : [NSString stringWithUTF8String:m.summary.c_str()];
+        self.footerLabel.stringValue = [NSString stringWithFormat:@"%s (%s): %@",
+                                        m.display_name.c_str(), m.tid.c_str(), summary];
+    }
+}
+
+- (void)revealModInFinder:(id)sender {
+    (void)sender;
+    NSInteger row = self.modsTable.selectedRow;
+    if (row < 0 || static_cast<size_t>(row) >= _mods.size()) return;
+    NSString* path = [NSString stringWithUTF8String:_mods[static_cast<size_t>(row)].path.c_str()];
+    if (path.length == 0) return;
+    [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
 }
 
 @end
