@@ -58,6 +58,9 @@ int main() {
                 "{\"name\":\"sys-switchproxy\",\"tid\":\"4200000000005350\"}");
     write_bytes(sd / "atmosphere" / "contents" / "4200000000005350" / "flags" / "boot2.flag", "");
 
+    write_bytes(sd / "atmosphere" / "contents" / "051B7E8CC5DCA000" / "exefs" / "main.npdm", "NPDM");
+    write_bytes(sd / "atmosphere" / "contents" / "0100000000001007" / "romfs" / "lyt" / "Player.szs", "SZS");
+
     // 1. Test detect_switch_sd
     switchkit::SdVolumeInfo vol = switchkit::detect_switch_sd(volumes.string());
     assert(vol.valid());
@@ -69,39 +72,54 @@ int main() {
     // 2. Test TitleDB + scan_mods
     switchkit::TitleDB db;
     assert(db.lookup("01009aa000faa000") == "Sonic Mania");
+    assert(db.lookup("0100D1501ABAE000") == "SOUTH PARK: SNOW DAY!");
+    assert(db.lookup("0100F43008C44000") == "Pokémon Legends: Z-A");
 
     auto mods = switchkit::scan_mods(sd.string(), db);
-    assert(mods.size() == 2);
-    assert(mods[0].tid == "01009AA000FAA000");
-    assert(mods[0].display_name == "Sonic Mania");
-    assert(mods[0].enabled);
-    assert(mods[0].has_romfs);
-    assert(!mods[0].is_sysmodule);
+    assert(mods.size() == 4);
 
-    assert(mods[1].tid == "4200000000005350");
-    assert(mods[1].display_name == "sys-switchproxy");
-    assert(mods[1].enabled);
-    assert(mods[1].is_sysmodule);
+    const switchkit::ModEntry* sonic = nullptr;
+    const switchkit::ModEntry* proxy = nullptr;
+    const switchkit::ModEntry* fwd = nullptr;
+    const switchkit::ModEntry* theme = nullptr;
+    for (const auto& m : mods) {
+        if (m.tid == "01009AA000FAA000") sonic = &m;
+        else if (m.tid == "4200000000005350") proxy = &m;
+        else if (m.tid == "051B7E8CC5DCA000") fwd = &m;
+        else if (m.tid == "0100000000001007") theme = &m;
+    }
+    assert(sonic && sonic->display_name == "Sonic Mania" && sonic->enabled && sonic->has_romfs && !sonic->summary.empty());
+    assert(proxy && proxy->display_name == "sys-switchproxy" && proxy->enabled && proxy->is_sysmodule);
+    assert(fwd && fwd->is_forwarder && !fwd->is_sysmodule);
+    assert(theme && theme->is_hos_applet && !theme->is_sysmodule);
 
     // 3. Test toggle_mod (disable & re-enable game mod and sysmodule)
     std::string err;
-    assert(switchkit::toggle_mod(sd.string(), mods[0], false, err));
+    assert(switchkit::toggle_mod(sd.string(), *sonic, false, err));
     assert(fs::exists(sd / "atmosphere" / "contents_disabled" / "01009AA000FAA000" / "RomFS" / "Data.rsdk"));
     assert(!fs::exists(sd / "atmosphere" / "contents" / "01009AA000FAA000"));
 
     auto mods_after_off = switchkit::scan_mods(sd.string(), db);
-    assert(mods_after_off.size() == 2);
-    assert(!mods_after_off[0].enabled);
-    assert(switchkit::toggle_mod(sd.string(), mods_after_off[0], true, err));
+    assert(mods_after_off.size() == 4);
+    for (const auto& m : mods_after_off) {
+        if (m.tid == "01009AA000FAA000") {
+            assert(!m.enabled);
+            assert(switchkit::toggle_mod(sd.string(), m, true, err));
+        }
+    }
     assert(fs::exists(sd / "atmosphere" / "contents" / "01009AA000FAA000" / "RomFS" / "Data.rsdk"));
 
-    assert(switchkit::toggle_mod(sd.string(), mods[1], false, err));
+    assert(switchkit::toggle_mod(sd.string(), *proxy, false, err));
     assert(fs::exists(sd / "atmosphere" / "contents" / "4200000000005350" / "flags" / "boot2.flag.disabled"));
     assert(!fs::exists(sd / "atmosphere" / "contents" / "4200000000005350" / "flags" / "boot2.flag"));
 
     auto mods_sys_off = switchkit::scan_mods(sd.string(), db);
-    assert(!mods_sys_off[1].enabled);
-    assert(switchkit::toggle_mod(sd.string(), mods_sys_off[1], true, err));
+    for (const auto& m : mods_sys_off) {
+        if (m.tid == "4200000000005350") {
+            assert(!m.enabled);
+            assert(switchkit::toggle_mod(sd.string(), m, true, err));
+        }
+    }
     assert(fs::exists(sd / "atmosphere" / "contents" / "4200000000005350" / "flags" / "boot2.flag"));
 
     // 4. Test install_mod_from_path (directory & zip archive, skipping ._*)

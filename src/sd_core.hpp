@@ -33,11 +33,14 @@ struct ModEntry {
     std::string display_name;
     bool enabled = true;
     bool is_sysmodule = false;
+    bool is_forwarder = false;
+    bool is_hos_applet = false;
     bool has_romfs = false;
     bool has_exefs = false;
     bool has_cheats = false;
     uint64_t size_bytes = 0;
     std::string path;
+    std::string summary;
 };
 
 struct InstallReport {

@@ -128,44 +128,38 @@ void TitleDB::seed_builtin() {
         const char* tid;
         const char* name;
     } kSeed[] = {
+        // Verified Switch games
         {"01009AA000FAA000", "Sonic Mania"},
         {"0100AD10102B2000", "BioShock Remastered"},
         {"0100B04011742000", "Monster Hunter Rise"},
         {"0100000000010000", "Super Mario Odyssey"},
         {"01007EF00011E000", "The Legend of Zelda: Breath of the Wild"},
-        {"0100F2C0115B6000", "The Legend of Zelda: Tears of the Kingdom"},
         {"0100E65002BB8000", "Stardew Valley"},
         {"01006F8002326000", "Animal Crossing: New Horizons"},
         {"01007820196A6000", "Red Dead Redemption"},
-        {"01000A10041EA000", "The Elder Scrolls V: Skyrim"},
-        {"0100F43008C44000", "Super Mario Bros. Wonder"},
+        {"0100187003A36000", "Pokémon: Let's Go, Eevee!"},
+        {"010018E011D92000", "Pokémon Shining Pearl"},
+        {"01001F5010DFA000", "Pokémon Legends: Arceus"},
+        {"0100D1501ABAE000", "SOUTH PARK: SNOW DAY!"},
+        {"0100F43008C44000", "Pokémon Legends: Z-A"},
         {"0100152000022000", "Mario Kart 8 Deluxe"},
         {"01006A800016E000", "Super Smash Bros. Ultimate"},
-        {"0100BAE021B70000", "Gran Turismo 4 Revisited"},
-        {"010013C00E930000", "Resident Evil Revelations 2"},
-        {"010018E011D92000", "Pokemon Legends: Arceus"},
-        {"0100D2F00D5C0000", "Cuphead"},
-        {"010065D018172000", "Sonic Frontiers"},
-        {"0100A5C00D162000", "Terraria"},
-        {"010030D005AE6000", "Hollow Knight"},
-        {"010024701DC2E000", "Balatro"},
-        {"0100D1501ABAE000", "Persona 5 Royal"},
-        {"0100F28011892000", "The Witcher 3: Wild Hunt"},
-        {"0100965017338000", "Fallout 3 (Megaton)"},
-        {"0100AE800C9C6000", "Minecraft"},
+        // HOS system applets (themes / qlaunch)
+        {"0100000000001000", "HOS: Home Menu (qlaunch)"},
+        {"0100000000001007", "HOS: PlayerSelect (тема)"},
+        {"0100000000001013", "HOS: NetConnect (тема)"},
+        // Sysmodules
         {"4200000000005350", "sys-switchproxy"},
-        {"0100000000000352", "emuiibo"},
-        {"420000000007E51A", "Tesla Menu"},
         {"00FF0000636C6BFF", "sys-clk"},
-        {"420000000000000E", "sys-ftpd-light"},
-        {"420000000000000B", "sys-con"},
-        {"0100000000000FAF", "Hekate Toolbox"},
         {"010000000000BD00", "MissionControl"},
-        {"010000000000D609", "SysDVR"},
-        {"4200000000000010", "ldn_mitm"},
+        {"420000000000000B", "sys-con"},
+        {"420000000007E51A", "ovlloader / Tesla"},
+        {"420000000007E51B", "nx-ovlloader"},
+        {"690000000000000D", "SysDVR"},
+        {"0000000000534C56", "SaltyNX"},
     };
     for (const auto& item : kSeed) {
-        entries_[item.tid] = item.name;
+        entries_.try_emplace(item.tid, item.name);
     }
 }
 
@@ -275,8 +269,9 @@ bool TitleDB::update_from_network(const std::string& cache_path, std::string& er
     std::string tmp_json = "/tmp/switchkit_titledb_" + std::to_string(getpid()) + ".json";
     int rc = run_spawn("/usr/bin/curl", {
         "-fsSL",
+        "--compressed",
         "--connect-timeout", "10",
-        "--max-time", "60",
+        "--max-time", "180",
         "-o", tmp_json,
         "https://raw.githubusercontent.com/blawar/titledb/master/US.en.json",
     });

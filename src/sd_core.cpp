@@ -109,6 +109,38 @@ bool looks_like_mod_tid_dir(const fs::path& dir) {
            has_child_ci(dir, "toolbox.json");
 }
 
+std::string build_mod_summary(const fs::path& dir) {
+    std::error_code ec;
+    std::vector<std::string> items;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        std::string name = entry.path().filename().string();
+        if (is_junk_file_name(name) || is_junk_dir_name(name)) continue;
+        if (name == "romfs_metadata.bin" || name == "fsmitm.flag") continue;
+        if (entry.is_directory(ec)) {
+            std::string sub_hint;
+            for (const auto& sub : fs::directory_iterator(entry.path(), ec)) {
+                if (ec) break;
+                std::string sname = sub.path().filename().string();
+                if (!is_junk_file_name(sname)) {
+                    sub_hint = sname;
+                    break;
+                }
+            }
+            items.push_back(sub_hint.empty() ? (name + "/") : (name + "/" + sub_hint));
+        } else {
+            items.push_back(name);
+        }
+        if (items.size() >= 4) break;
+    }
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += items[i];
+    }
+    return out;
+}
+
 bool copy_file_raw(const fs::path& src, const fs::path& dst, uint64_t& bytes_out, std::string& err_out) {
     std::error_code ec;
     fs::create_directories(dst.parent_path(), ec);
@@ -187,6 +219,8 @@ void scan_contents_dir(const fs::path& contents_dir,
         bool has_exefs_nsp = fs::exists(entry.path() / "exefs.nsp", ec);
         bool has_toolbox = fs::exists(entry.path() / "toolbox.json", ec);
         mod.is_sysmodule = has_exefs_nsp || has_toolbox || starts_with(tid, "4200");
+        mod.is_hos_applet = !mod.is_sysmodule && starts_with(tid, "0100000000001");
+        mod.is_forwarder = !mod.is_sysmodule && !mod.has_romfs && mod.has_exefs && starts_with(tid, "05");
 
         if (mod.is_sysmodule) {
             bool flag_on = fs::exists(entry.path() / "flags" / "boot2.flag", ec);
@@ -202,9 +236,14 @@ void scan_contents_dir(const fs::path& contents_dir,
             mod.display_name = db.lookup(tid);
         }
         if (mod.display_name.empty()) {
-            mod.display_name = tid;
+            if (mod.is_forwarder) {
+                mod.display_name = "Форвардер (" + tid.substr(0, 8) + "...)";
+            } else {
+                mod.display_name = tid;
+            }
         }
 
+        mod.summary = build_mod_summary(entry.path());
         mod.size_bytes = compute_dir_size(entry.path());
         out.push_back(std::move(mod));
     }
