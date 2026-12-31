@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <DiskArbitration/DiskArbitration.h>
 
+#include "i18n.hpp"
 #include "sd_core.hpp"
 #include "title_db.hpp"
 
@@ -48,27 +49,27 @@ void set_autostart(bool enable) {
         << "</dict>\n</plist>\n";
 }
 
-NSString* format_size(uint64_t bytes) {
+NSString* format_size(uint64_t bytes, switchkit::Lang lang) {
     double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
     if (mb >= 1024.0) {
-        return [NSString stringWithFormat:@"%.2f ГБ", mb / 1024.0];
+        return [NSString stringWithFormat:@"%.2f %s", mb / 1024.0, switchkit::tr(lang, "ГБ", "GB")];
     }
     if (mb >= 1.0) {
-        return [NSString stringWithFormat:@"%.1f МБ", mb];
+        return [NSString stringWithFormat:@"%.1f %s", mb, switchkit::tr(lang, "МБ", "MB")];
     }
     double kb = static_cast<double>(bytes) / 1024.0;
-    return [NSString stringWithFormat:@"%.0f КБ", kb];
+    return [NSString stringWithFormat:@"%.0f %s", kb, switchkit::tr(lang, "КБ", "KB")];
 }
 
-NSString* mod_type_string(const switchkit::ModEntry& m) {
+NSString* mod_type_string(const switchkit::ModEntry& m, switchkit::Lang lang) {
     NSMutableArray<NSString*>* parts = [NSMutableArray array];
     if (m.is_sysmodule) [parts addObject:@"Sysmodule"];
-    else if (m.is_hos_applet) [parts addObject:@"Тема HOS"];
+    else if (m.is_hos_applet) [parts addObject:[NSString stringWithUTF8String:switchkit::tr(lang, "Тема HOS", "HOS Theme")]];
     else if (m.is_forwarder) [parts addObject:@"Forwarder"];
     if (m.has_romfs) [parts addObject:@"RomFS"];
     if (m.has_exefs) [parts addObject:@"ExeFS"];
     if (m.has_cheats) [parts addObject:@"Cheats"];
-    if (parts.count == 0) [parts addObject:@"Контент"];
+    if (parts.count == 0) [parts addObject:[NSString stringWithUTF8String:switchkit::tr(lang, "Контент", "Content")]];
     return [parts componentsJoinedByString:@" + "];
 }
 
@@ -154,13 +155,23 @@ NSString* mod_type_string(const switchkit::ModEntry& m) {
 @property (nonatomic, strong) NSStatusItem* statusItem;
 @property (nonatomic, strong) NSMenu* menu;
 @property (nonatomic, strong) NSMenuItem* sdStatusMenuItem;
+@property (nonatomic, strong) NSMenuItem* openMenuItem;
 @property (nonatomic, strong) NSMenuItem* cleanMenuItem;
 @property (nonatomic, strong) NSMenuItem* ejectMenuItem;
+@property (nonatomic, strong) NSMenuItem* updateDbMenuItem;
 @property (nonatomic, strong) NSMenuItem* autostartMenuItem;
+@property (nonatomic, strong) NSMenuItem* langMenuItem;
+@property (nonatomic, strong) NSMenuItem* langRuItem;
+@property (nonatomic, strong) NSMenuItem* langEnItem;
+@property (nonatomic, strong) NSMenuItem* quitMenuItem;
 
 @property (nonatomic, strong) NSWindow* window;
+@property (nonatomic, strong) NSTabView* tabView;
+@property (nonatomic, strong) DropZoneView* dropZone;
 @property (nonatomic, strong) NSTextField* headerLabel;
 @property (nonatomic, strong) NSTextField* footerLabel;
+@property (nonatomic, strong) NSButton* langToggleButton;
+@property (nonatomic, strong) NSButton* refreshButton;
 @property (nonatomic, strong) NSButton* cleanButton;
 @property (nonatomic, strong) NSButton* ejectButton;
 @property (nonatomic, strong) NSButton* installButton;
@@ -185,10 +196,28 @@ static void da_disk_callback(DADiskRef disk, void* context);
     switchkit::TitleDB _titleDb;
     switchkit::SdVolumeInfo _sd;
     std::vector<switchkit::ModEntry> _mods;
+    switchkit::Lang _lang;
+}
+
+- (NSString*)tr:(const char*)ru en:(const char*)en {
+    return [NSString stringWithUTF8String:switchkit::tr(_lang, ru, en)];
+}
+
+- (void)loadLanguagePreference {
+    NSString* saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"language"];
+    if ([saved isEqualToString:@"ru"]) {
+        _lang = switchkit::Lang::Ru;
+    } else if ([saved isEqualToString:@"en"]) {
+        _lang = switchkit::Lang::En;
+    } else {
+        NSString* pref = [NSLocale preferredLanguages].firstObject;
+        _lang = [pref hasPrefix:@"ru"] ? switchkit::Lang::Ru : switchkit::Lang::En;
+    }
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     (void)notification;
+    [self loadLanguagePreference];
     _workerQueue = dispatch_queue_create("local.kai.switchkit.worker", DISPATCH_QUEUE_SERIAL);
     _titleDb.load_cache(switchkit::default_titledb_cache_path());
 
@@ -222,52 +251,103 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.menu.delegate = self;
     self.menu.autoenablesItems = NO;
 
-    self.sdStatusMenuItem = [[NSMenuItem alloc] initWithTitle:@"SD: не подключена" action:nil keyEquivalent:@""];
+    self.sdStatusMenuItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
     self.sdStatusMenuItem.enabled = NO;
 
-    NSMenuItem* openItem = [[NSMenuItem alloc] initWithTitle:@"Открыть SwitchKit..."
-                                                      action:@selector(openMainWindow:)
-                                               keyEquivalent:@"o"];
-    openItem.target = self;
+    self.openMenuItem = [[NSMenuItem alloc] initWithTitle:@""
+                                                   action:@selector(openMainWindow:)
+                                            keyEquivalent:@"o"];
+    self.openMenuItem.target = self;
 
-    self.cleanMenuItem = [[NSMenuItem alloc] initWithTitle:@"Очистить ._* мусор на SD"
+    self.cleanMenuItem = [[NSMenuItem alloc] initWithTitle:@""
                                                     action:@selector(cleanJunkAction:)
                                              keyEquivalent:@""];
     self.cleanMenuItem.target = self;
 
-    self.ejectMenuItem = [[NSMenuItem alloc] initWithTitle:@"Очистить и извлечь SD"
+    self.ejectMenuItem = [[NSMenuItem alloc] initWithTitle:@""
                                                     action:@selector(ejectSdAction:)
                                              keyEquivalent:@"e"];
     self.ejectMenuItem.target = self;
 
-    NSMenuItem* updateDbItem = [[NSMenuItem alloc] initWithTitle:@"Обновить базу TitleDB"
-                                                          action:@selector(updateTitleDbAction:)
-                                                   keyEquivalent:@""];
-    updateDbItem.target = self;
+    self.updateDbMenuItem = [[NSMenuItem alloc] initWithTitle:@""
+                                                       action:@selector(updateTitleDbAction:)
+                                                keyEquivalent:@""];
+    self.updateDbMenuItem.target = self;
 
-    self.autostartMenuItem = [[NSMenuItem alloc] initWithTitle:@"Автозапуск при входе"
+    self.autostartMenuItem = [[NSMenuItem alloc] initWithTitle:@""
                                                         action:@selector(toggleAutostartAction:)
                                                  keyEquivalent:@""];
     self.autostartMenuItem.target = self;
 
-    NSMenuItem* quitItem = [[NSMenuItem alloc] initWithTitle:@"Выход"
-                                                      action:@selector(quitAction:)
-                                               keyEquivalent:@"q"];
-    quitItem.target = self;
+    self.langMenuItem = [[NSMenuItem alloc] initWithTitle:@"Язык / Language" action:nil keyEquivalent:@""];
+    NSMenu* langSubmenu = [[NSMenu alloc] initWithTitle:@"Language"];
+    self.langRuItem = [[NSMenuItem alloc] initWithTitle:@"Русский" action:@selector(selectRussian:) keyEquivalent:@""];
+    self.langRuItem.target = self;
+    self.langEnItem = [[NSMenuItem alloc] initWithTitle:@"English" action:@selector(selectEnglish:) keyEquivalent:@""];
+    self.langEnItem.target = self;
+    [langSubmenu addItem:self.langRuItem];
+    [langSubmenu addItem:self.langEnItem];
+    self.langMenuItem.submenu = langSubmenu;
+
+    self.quitMenuItem = [[NSMenuItem alloc] initWithTitle:@""
+                                                   action:@selector(quitAction:)
+                                            keyEquivalent:@"q"];
+    self.quitMenuItem.target = self;
 
     [self.menu addItem:self.sdStatusMenuItem];
     [self.menu addItem:[NSMenuItem separatorItem]];
-    [self.menu addItem:openItem];
+    [self.menu addItem:self.openMenuItem];
     [self.menu addItem:self.cleanMenuItem];
     [self.menu addItem:self.ejectMenuItem];
     [self.menu addItem:[NSMenuItem separatorItem]];
-    [self.menu addItem:updateDbItem];
+    [self.menu addItem:self.updateDbMenuItem];
     [self.menu addItem:self.autostartMenuItem];
+    [self.menu addItem:self.langMenuItem];
     [self.menu addItem:[NSMenuItem separatorItem]];
-    [self.menu addItem:quitItem];
+    [self.menu addItem:self.quitMenuItem];
 
+    [self applyLanguageToMenu];
     self.statusItem.menu = self.menu;
     [self updateStatusBadge];
+}
+
+- (void)applyLanguageToMenu {
+    self.openMenuItem.title = [self tr:"Открыть SwitchKit..." en:"Open SwitchKit..."];
+    self.cleanMenuItem.title = [self tr:"Очистить ._* мусор на SD" en:"Clean ._* Junk on SD"];
+    self.ejectMenuItem.title = [self tr:"Очистить и извлечь SD" en:"Clean & Eject SD"];
+    self.updateDbMenuItem.title = [self tr:"Обновить базу TitleDB" en:"Update TitleDB"];
+    self.autostartMenuItem.title = [self tr:"Автозапуск при входе" en:"Launch at Login"];
+    self.langMenuItem.title = [self tr:"Язык / Language" en:"Language / Язык"];
+    self.langRuItem.state = (_lang == switchkit::Lang::Ru) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.langEnItem.state = (_lang == switchkit::Lang::En) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.quitMenuItem.title = [self tr:"Выход" en:"Quit"];
+}
+
+- (void)selectRussian:(id)sender {
+    (void)sender;
+    _lang = switchkit::Lang::Ru;
+    [[NSUserDefaults standardUserDefaults] setObject:@"ru" forKey:@"language"];
+    [self applyLanguageToMenu];
+    [self applyLanguageToWindow];
+    [self reloadWindowUI];
+}
+
+- (void)selectEnglish:(id)sender {
+    (void)sender;
+    _lang = switchkit::Lang::En;
+    [[NSUserDefaults standardUserDefaults] setObject:@"en" forKey:@"language"];
+    [self applyLanguageToMenu];
+    [self applyLanguageToWindow];
+    [self reloadWindowUI];
+}
+
+- (void)toggleLanguageAction:(id)sender {
+    (void)sender;
+    if (_lang == switchkit::Lang::Ru) {
+        [self selectEnglish:nil];
+    } else {
+        [self selectRussian:nil];
+    }
 }
 
 - (void)setupDiskArbitration {
@@ -289,14 +369,17 @@ static void da_disk_callback(DADiskRef disk, void* context);
 
 - (void)menuWillOpen:(NSMenu*)menu {
     (void)menu;
+    [self applyLanguageToMenu];
     if (_sd.valid()) {
-        NSString* freeStr = format_size(_sd.free_bytes);
-        self.sdStatusMenuItem.title = [NSString stringWithFormat:@"SD: %s (%@ свободно, модов: %zu)",
+        NSString* freeStr = format_size(_sd.free_bytes, _lang);
+        self.sdStatusMenuItem.title = [NSString stringWithFormat:[self tr:"SD: %s (%@ свободно, модов: %zu)"
+                                                                       en:"SD: %s (%@ free, mods: %zu)"],
                                        _sd.volume_name.c_str(), freeStr, _mods.size()];
         self.cleanMenuItem.enabled = !_busy;
         self.ejectMenuItem.enabled = !_busy;
     } else {
-        self.sdStatusMenuItem.title = @"SD: подключи Switch через Hekate UMS";
+        self.sdStatusMenuItem.title = [self tr:"SD: подключи Switch через Hekate UMS"
+                                            en:"SD: connect Switch via Hekate UMS"];
         self.cleanMenuItem.enabled = NO;
         self.ejectMenuItem.enabled = NO;
     }
@@ -336,37 +419,37 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.window.delegate = self;
     [self.window center];
 
-    NSTabView* tabs = [[NSTabView alloc] initWithFrame:self.window.contentView.bounds];
-    tabs.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [self.window.contentView addSubview:tabs];
+    self.tabView = [[NSTabView alloc] initWithFrame:self.window.contentView.bounds];
+    self.tabView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self.window.contentView addSubview:self.tabView];
 
     // Tab 1: SD и Моды
     NSTabViewItem* sdTab = [[NSTabViewItem alloc] initWithIdentifier:@"sd"];
-    sdTab.label = @"SD и Моды";
     [self buildSdTabView:sdTab.view];
-    [tabs addTabViewItem:sdTab];
+    [self.tabView addTabViewItem:sdTab];
 
     // Tab 2..5 placeholders
-    self.jksvInfoLabel = [self addPlaceholderTab:tabs
+    self.jksvInfoLabel = [self addPlaceholderTab:self.tabView
                                       identifier:@"jksv"
                                            label:@"Сейвы (JKSV)"
                                           branch:@"feat/save-vault"
                                      description:@"Автобэкап JKSV/ с историей версий и кросс-конвертацией сохранений (Stardew Valley, Terraria, Skyrim и др.)."];
-    self.albumInfoLabel = [self addPlaceholderTab:tabs
+    self.albumInfoLabel = [self addPlaceholderTab:self.tabView
                                        identifier:@"album"
                                             label:@"Альбом"
                                            branch:@"feat/album-sync"
                                       description:@"Выгрузка скриншотов и клипов из Nintendo/Album с расшифровкой Title ID и раскладкой по папкам игр."];
-    self.ocInfoLabel = [self addPlaceholderTab:tabs
+    self.ocInfoLabel = [self addPlaceholderTab:self.tabView
                                     identifier:@"oc"
                                          label:@"Разгон (OC)"
                                         branch:@"feat/oc-editor"
-                                   description:@"Графический редактор профилей sys-clk / Horizon OC под Mariko/OLED с учётом модов 60 FPS и 21:9."];
-    self.audioInfoLabel = [self addPlaceholderTab:tabs
+                                   description:@"Графический редактор профилей sys-clk / Horizon OC под Mariko/OLED/Erista/Lite с учётом модов 60 FPS и 21:9."];
+    self.audioInfoLabel = [self addPlaceholderTab:self.tabView
                                        identifier:@"audio"
                                             label:@"Звук"
                                            branch:@"feat/audio-bridge"
                                       description:@"Лёгкий аудио-мост Switch → Mac (SysDVR audio-only / USB Line-In) для вывода звука в общие наушники без BT-лимита."];
+    [self applyLanguageToWindow];
 }
 
 - (NSTextField*)addPlaceholderTab:(NSTabView*)tabs
@@ -416,25 +499,28 @@ static void da_disk_callback(DADiskRef disk, void* context);
                                                forOrientation:NSLayoutConstraintOrientationHorizontal];
     self.headerLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSButton* refreshBtn = [NSButton buttonWithTitle:@"Обновить" target:self action:@selector(refreshButtonAction:)];
-    refreshBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    self.refreshButton = [NSButton buttonWithTitle:@"" target:self action:@selector(refreshButtonAction:)];
+    self.refreshButton.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.installButton = [NSButton buttonWithTitle:@"+ Установить мод..." target:self action:@selector(pickAndInstallMod:)];
+    self.langToggleButton = [NSButton buttonWithTitle:@"RU / EN" target:self action:@selector(toggleLanguageAction:)];
+    self.langToggleButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.installButton = [NSButton buttonWithTitle:@"" target:self action:@selector(pickAndInstallMod:)];
     self.installButton.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.revealButton = [NSButton buttonWithTitle:@"Показать в Finder" target:self action:@selector(revealModInFinder:)];
+    self.revealButton = [NSButton buttonWithTitle:@"" target:self action:@selector(revealModInFinder:)];
     self.revealButton.enabled = NO;
     self.revealButton.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.cleanButton = [NSButton buttonWithTitle:@"Очистить ._*" target:self action:@selector(cleanJunkAction:)];
+    self.cleanButton = [NSButton buttonWithTitle:@"" target:self action:@selector(cleanJunkAction:)];
     self.cleanButton.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.ejectButton = [NSButton buttonWithTitle:@"Извлечь SD" target:self action:@selector(ejectSdAction:)];
+    self.ejectButton = [NSButton buttonWithTitle:@"" target:self action:@selector(ejectSdAction:)];
     self.ejectButton.translatesAutoresizingMaskIntoConstraints = NO;
 
-    DropZoneView* dropZone = [[DropZoneView alloc] initWithFrame:NSZeroRect];
-    dropZone.delegate = self;
-    dropZone.translatesAutoresizingMaskIntoConstraints = NO;
+    self.dropZone = [[DropZoneView alloc] initWithFrame:NSZeroRect];
+    self.dropZone.delegate = self;
+    self.dropZone.translatesAutoresizingMaskIntoConstraints = NO;
 
     NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     scroll.hasVerticalScroller = YES;
@@ -489,22 +575,26 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.footerLabel.translatesAutoresizingMaskIntoConstraints = NO;
 
     [root addSubview:self.headerLabel];
-    [root addSubview:refreshBtn];
+    [root addSubview:self.refreshButton];
+    [root addSubview:self.langToggleButton];
     [root addSubview:self.installButton];
     [root addSubview:self.revealButton];
     [root addSubview:self.cleanButton];
     [root addSubview:self.ejectButton];
-    [root addSubview:dropZone];
+    [root addSubview:self.dropZone];
     [root addSubview:scroll];
     [root addSubview:self.footerLabel];
 
     [NSLayoutConstraint activateConstraints:@[
         [self.headerLabel.topAnchor constraintEqualToAnchor:root.topAnchor constant:12.0],
         [self.headerLabel.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
-        [self.headerLabel.trailingAnchor constraintLessThanOrEqualToAnchor:refreshBtn.leadingAnchor constant:-10.0],
+        [self.headerLabel.trailingAnchor constraintLessThanOrEqualToAnchor:self.refreshButton.leadingAnchor constant:-10.0],
 
-        [refreshBtn.centerYAnchor constraintEqualToAnchor:self.headerLabel.centerYAnchor],
-        [refreshBtn.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+        [self.langToggleButton.centerYAnchor constraintEqualToAnchor:self.headerLabel.centerYAnchor],
+        [self.langToggleButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+
+        [self.refreshButton.centerYAnchor constraintEqualToAnchor:self.headerLabel.centerYAnchor],
+        [self.refreshButton.trailingAnchor constraintEqualToAnchor:self.langToggleButton.leadingAnchor constant:-8.0],
 
         [self.installButton.topAnchor constraintEqualToAnchor:self.headerLabel.bottomAnchor constant:10.0],
         [self.installButton.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
@@ -518,12 +608,12 @@ static void da_disk_callback(DADiskRef disk, void* context);
         [self.cleanButton.centerYAnchor constraintEqualToAnchor:self.installButton.centerYAnchor],
         [self.cleanButton.trailingAnchor constraintEqualToAnchor:self.ejectButton.leadingAnchor constant:-8.0],
 
-        [dropZone.topAnchor constraintEqualToAnchor:self.installButton.bottomAnchor constant:10.0],
-        [dropZone.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
-        [dropZone.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
-        [dropZone.heightAnchor constraintEqualToConstant:48.0],
+        [self.dropZone.topAnchor constraintEqualToAnchor:self.installButton.bottomAnchor constant:10.0],
+        [self.dropZone.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+        [self.dropZone.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+        [self.dropZone.heightAnchor constraintEqualToConstant:48.0],
 
-        [scroll.topAnchor constraintEqualToAnchor:dropZone.bottomAnchor constant:10.0],
+        [scroll.topAnchor constraintEqualToAnchor:self.dropZone.bottomAnchor constant:10.0],
         [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
         [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
         [scroll.bottomAnchor constraintEqualToAnchor:self.footerLabel.topAnchor constant:-8.0],
@@ -534,16 +624,48 @@ static void da_disk_callback(DADiskRef disk, void* context);
     ]];
 }
 
+- (void)applyLanguageToWindow {
+    if (!self.window) return;
+    self.langToggleButton.title = (_lang == switchkit::Lang::Ru) ? @"RU / EN" : @"EN / RU";
+    self.refreshButton.title = [self tr:"Обновить" en:"Refresh"];
+    self.installButton.title = [self tr:"+ Установить мод..." en:"+ Install Mod..."];
+    self.revealButton.title = [self tr:"Показать в Finder" en:"Reveal in Finder"];
+    self.cleanButton.title = [self tr:"Очистить ._*" en:"Clean ._*"];
+    self.ejectButton.title = [self tr:"Извлечь SD" en:"Eject SD"];
+    self.dropZone.label.stringValue = [self tr:"Перетащи сюда папку мода или архив (.zip, .7z, .rar) — уложится на SD без ._* мусора"
+                                            en:"Drop mod folder or archive (.zip, .7z, .rar) here — installs to SD without ._* junk"];
+
+    NSArray<NSTableColumn*>* cols = self.modsTable.tableColumns;
+    if (cols.count >= 5) {
+        cols[0].title = [self tr:"Вкл" en:"On"];
+        cols[1].title = [self tr:"Игра / Модуль" en:"Game / Module"];
+        cols[2].title = @"Title ID";
+        cols[3].title = [self tr:"Тип" en:"Type"];
+        cols[4].title = [self tr:"Размер" en:"Size"];
+    }
+
+    NSArray<NSTabViewItem*>* items = self.tabView.tabViewItems;
+    if (items.count >= 5) {
+        items[0].label = [self tr:"SD и Моды" en:"SD & Mods"];
+        items[1].label = [self tr:"Сейвы (JKSV)" en:"Saves (JKSV)"];
+        items[2].label = [self tr:"Альбом" en:"Album"];
+        items[3].label = [self tr:"Разгон (OC)" en:"OC Editor"];
+        items[4].label = [self tr:"Звук" en:"Audio"];
+    }
+}
+
 - (void)reloadWindowUI {
     if (!self.window) return;
 
     if (_sd.valid()) {
-        self.headerLabel.stringValue = [NSString stringWithFormat:@"%s — свободно %@ из %@",
+        self.headerLabel.stringValue = [NSString stringWithFormat:[self tr:"%s — свободно %@ из %@"
+                                                                        en:"%s — %@ free of %@"],
                                         _sd.volume_name.c_str(),
-                                        format_size(_sd.free_bytes),
-                                        format_size(_sd.total_bytes)];
+                                        format_size(_sd.free_bytes, _lang),
+                                        format_size(_sd.total_bytes, _lang)];
     } else {
-        self.headerLabel.stringValue = @"Switch SD не подключена (запусти Hekate UMS)";
+        self.headerLabel.stringValue = [self tr:"Switch SD не подключена (запусти Hekate UMS)"
+                                             en:"Switch SD not connected (start Hekate UMS)"];
     }
 
     BOOL canAct = _sd.valid() && !_busy;
@@ -555,22 +677,28 @@ static void da_disk_callback(DADiskRef disk, void* context);
     if (self.statusMessage.length > 0) {
         self.footerLabel.stringValue = self.statusMessage;
     } else if (_sd.valid()) {
-        self.footerLabel.stringValue = [NSString stringWithFormat:@"Найдено модов и модулей: %zu  |  База TitleDB: %zu",
+        self.footerLabel.stringValue = [NSString stringWithFormat:[self tr:"Найдено модов и модулей: %zu  |  База TitleDB: %zu"
+                                                                        en:"Mods & modules: %zu  |  TitleDB: %zu"],
                                         _mods.size(), _titleDb.size()];
     } else {
-        self.footerLabel.stringValue = @"Ожидание подключения Switch SD...";
+        self.footerLabel.stringValue = [self tr:"Ожидание подключения Switch SD..."
+                                             en:"Waiting for Switch SD..."];
     }
 
     self.jksvInfoLabel.stringValue = _sd.valid()
-        ? (_sd.has_jksv ? @"Статус на SD: найдена папка JKSV/" : @"Статус на SD: папка JKSV/ не найдена")
-        : @"Статус на SD: карта не подключена";
+        ? (_sd.has_jksv ? [self tr:"Статус на SD: найдена папка JKSV/" en:"SD status: JKSV/ folder found"]
+                        : [self tr:"Статус на SD: папка JKSV/ не найдена" en:"SD status: JKSV/ folder not found"])
+        : [self tr:"Статус на SD: карта не подключена" en:"SD status: card not connected"];
     self.albumInfoLabel.stringValue = _sd.valid()
-        ? (_sd.has_album ? @"Статус на SD: найдена папка Nintendo/Album" : @"Статус на SD: папка Nintendo/Album не найдена")
-        : @"Статус на SD: карта не подключена";
+        ? (_sd.has_album ? [self tr:"Статус на SD: найдена папка Nintendo/Album" en:"SD status: Nintendo/Album found"]
+                         : [self tr:"Статус на SD: папка Nintendo/Album не найдена" en:"SD status: Nintendo/Album not found"])
+        : [self tr:"Статус на SD: карта не подключена" en:"SD status: card not connected"];
     self.ocInfoLabel.stringValue = _sd.valid()
-        ? (_sd.has_sysclk ? @"Статус на SD: найден config/sys-clk/config.ini" : @"Статус на SD: config/sys-clk/config.ini не найден")
-        : @"Статус на SD: карта не подключена";
-    self.audioInfoLabel.stringValue = @"Статус на Mac: ожидание реализации аудио-моста";
+        ? (_sd.has_sysclk ? [self tr:"Статус на SD: найден config/sys-clk/config.ini" en:"SD status: config/sys-clk/config.ini found"]
+                          : [self tr:"Статус на SD: config/sys-clk/config.ini не найден" en:"SD status: config/sys-clk/config.ini not found"])
+        : [self tr:"Статус на SD: карта не подключена" en:"SD status: card not connected"];
+    self.audioInfoLabel.stringValue = [self tr:"Статус на Mac: ожидание реализации аудио-моста"
+                                            en:"Mac status: waiting for audio bridge implementation"];
 
     [self.modsTable reloadData];
     NSInteger sel = self.modsTable.selectedRow;
@@ -580,6 +708,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
     self.window = nil;
+    self.tabView = nil;
+    self.dropZone = nil;
     self.modsTable = nil;
 }
 
@@ -593,7 +723,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
 
 - (void)refreshButtonAction:(id)sender {
     (void)sender;
-    [self refreshSdStateAsyncWithMessage:@"Список обновлён."];
+    [self refreshSdStateAsyncWithMessage:[self tr:"Список обновлён." en:"List refreshed."]];
 }
 
 - (void)cleanJunkAction:(id)sender {
@@ -601,7 +731,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     if (!_sd.valid() || _busy) return;
     _busy = YES;
     std::string sdPath = _sd.mount_path;
-    self.statusMessage = @"Очистка macOS-мусора (._*, .DS_Store, .Spotlight-V100)...";
+    self.statusMessage = [self tr:"Очистка macOS-мусора (._*, .DS_Store, .Spotlight-V100)..."
+                               en:"Cleaning macOS junk (._*, .DS_Store, .Spotlight-V100)..."];
     [self reloadWindowUI];
 
     dispatch_async(_workerQueue, ^{
@@ -611,8 +742,9 @@ static void da_disk_callback(DADiskRef disk, void* context);
             if (!rep.error.empty()) {
                 self.statusMessage = [NSString stringWithUTF8String:rep.error.c_str()];
             } else {
-                self.statusMessage = [NSString stringWithFormat:@"Очищено файлов: %zu, папок: %zu (освобождено %@)",
-                                      rep.files_removed, rep.dirs_removed, format_size(rep.bytes_freed)];
+                self.statusMessage = [NSString stringWithFormat:[self tr:"Очищено файлов: %zu, папок: %zu (освобождено %@)"
+                                                                        en:"Cleaned files: %zu, folders: %zu (freed %@)"],
+                                      rep.files_removed, rep.dirs_removed, format_size(rep.bytes_freed, self->_lang)];
             }
             [self reloadWindowUI];
         });
@@ -624,7 +756,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     if (!_sd.valid() || _busy) return;
     _busy = YES;
     std::string sdPath = _sd.mount_path;
-    self.statusMessage = @"Очистка ._* и безопасное извлечение SD...";
+    self.statusMessage = [self tr:"Очистка ._* и безопасное извлечение SD..."
+                               en:"Cleaning ._* and safely ejecting SD..."];
     [self reloadWindowUI];
 
     dispatch_async(_workerQueue, ^{
@@ -633,7 +766,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_busy = NO;
             NSString* msg = ok
-                ? @"SD очищена от ._* и безопасно извлечена."
+                ? [self tr:"SD очищена от ._* и безопасно извлечена." en:"SD cleaned and safely ejected."]
                 : [NSString stringWithUTF8String:err.c_str()];
             [self refreshSdStateAsyncWithMessage:msg];
         });
@@ -644,7 +777,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     (void)sender;
     if (_busy) return;
     _busy = YES;
-    self.statusMessage = @"Загрузка актуальной базы TitleDB (US.en.json)...";
+    self.statusMessage = [self tr:"Загрузка актуальной базы TitleDB (US.en.json)..."
+                               en:"Downloading TitleDB (US.en.json)..."];
     [self reloadWindowUI];
 
     dispatch_async(_workerQueue, ^{
@@ -653,7 +787,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_busy = NO;
             NSString* msg = ok
-                ? [NSString stringWithFormat:@"TitleDB обновлена: %zu записей.", self->_titleDb.size()]
+                ? [NSString stringWithFormat:[self tr:"TitleDB обновлена: %zu записей."
+                                                      en:"TitleDB updated: %zu entries."], self->_titleDb.size()]
                 : [NSString stringWithUTF8String:err.c_str()];
             [self refreshSdStateAsyncWithMessage:msg];
         });
@@ -677,7 +812,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = YES;
-    panel.message = @"Выбери папку или архив (.zip, .7z, .rar) с модом / русификатором";
+    panel.message = [self tr:"Выбери папку или архив (.zip, .7z, .rar) с модом / русификатором"
+                          en:"Choose mod folder or archive (.zip, .7z, .rar)"];
     if ([panel runModal] == NSModalResponseOK) {
         NSMutableArray<NSString*>* paths = [NSMutableArray array];
         for (NSURL* u in panel.URLs) {
@@ -692,7 +828,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     _busy = YES;
     std::string sdPath = _sd.mount_path;
     NSArray<NSString*>* copiedPaths = [paths copy];
-    self.statusMessage = @"Распаковка и установка мода на SD (без ._*)...";
+    self.statusMessage = [self tr:"Распаковка и установка мода на SD (без ._*)..."
+                               en:"Extracting and installing mod to SD (no ._*)..."];
     [self reloadWindowUI];
 
     dispatch_async(_workerQueue, ^{
@@ -717,8 +854,9 @@ static void da_disk_callback(DADiskRef disk, void* context);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_busy = NO;
             NSString* msg = lastErr.empty()
-                ? [NSString stringWithFormat:@"Установлено (%@): %zu файлов (%@)",
-                   [tids componentsJoinedByString:@", "], totalFiles, format_size(totalBytes)]
+                ? [NSString stringWithFormat:[self tr:"Установлено (%@): %zu файлов (%@)"
+                                                      en:"Installed (%@): %zu files (%@)"],
+                   [tids componentsJoinedByString:@", "], totalFiles, format_size(totalBytes, self->_lang)]
                 : [NSString stringWithUTF8String:lastErr.c_str()];
             [self refreshSdStateAsyncWithMessage:msg];
         });
@@ -740,7 +878,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_busy = NO;
             NSString* msg = ok
-                ? [NSString stringWithFormat:@"%s: %@", entry.display_name.c_str(), enable ? @"включён" : @"выключен"]
+                ? [NSString stringWithFormat:@"%s: %@", entry.display_name.c_str(),
+                   enable ? [self tr:"включён" en:"enabled"] : [self tr:"выключен" en:"disabled"]]
                 : [NSString stringWithUTF8String:err.c_str()];
             [self refreshSdStateAsyncWithMessage:msg];
         });
@@ -782,10 +921,10 @@ static void da_disk_callback(DADiskRef disk, void* context);
         tf.stringValue = [NSString stringWithUTF8String:m.tid.c_str()];
         tf.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
     } else if ([colId isEqualToString:@"type"]) {
-        tf.stringValue = mod_type_string(m);
+        tf.stringValue = mod_type_string(m, _lang);
         tf.font = [NSFont systemFontOfSize:12.0];
     } else if ([colId isEqualToString:@"size"]) {
-        tf.stringValue = format_size(m.size_bytes);
+        tf.stringValue = format_size(m.size_bytes, _lang);
         tf.font = [NSFont systemFontOfSize:12.0];
     }
     return tf;
@@ -799,7 +938,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     if (validRow) {
         const switchkit::ModEntry& m = _mods[static_cast<size_t>(row)];
         NSString* summary = m.summary.empty()
-            ? @"пусто"
+            ? [self tr:"пусто" en:"empty"]
             : [NSString stringWithUTF8String:m.summary.c_str()];
         self.footerLabel.stringValue = [NSString stringWithFormat:@"%s (%s): %@",
                                         m.display_name.c_str(), m.tid.c_str(), summary];
