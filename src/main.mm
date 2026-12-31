@@ -3,6 +3,7 @@
 
 #include "i18n.hpp"
 #include "oc_core.hpp"
+#include "save_vault.hpp"
 #include "sd_core.hpp"
 #include "title_db.hpp"
 
@@ -179,7 +180,14 @@ NSString* mod_type_string(const switchkit::ModEntry& m, switchkit::Lang lang) {
 @property (nonatomic, strong) NSButton* revealButton;
 @property (nonatomic, strong) NSTableView* modsTable;
 
-@property (nonatomic, strong) NSTextField* jksvInfoLabel;
+@property (nonatomic, strong) NSSegmentedControl* saveSourceSeg;
+@property (nonatomic, strong) NSButton* saveBackupBtn;
+@property (nonatomic, strong) NSButton* saveRestoreBtn;
+@property (nonatomic, strong) NSButton* saveStardewBtn;
+@property (nonatomic, strong) NSButton* saveOpenVaultBtn;
+@property (nonatomic, strong) NSTableView* saveTable;
+@property (nonatomic, strong) NSTextField* saveStatusLabel;
+
 @property (nonatomic, strong) NSTextField* albumInfoLabel;
 @property (nonatomic, strong) NSTextField* audioInfoLabel;
 
@@ -232,6 +240,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     size_t _selectedOcFileIdx;
     switchkit::OcConfig _ocConfig;
     std::string _ocLoadedSdPath;
+    std::vector<switchkit::SaveEntry> _sdSaves;
+    std::vector<switchkit::SaveEntry> _vaultSaves;
 }
 
 - (NSString*)tr:(const char*)ru en:(const char*)en {
@@ -435,16 +445,21 @@ static void da_disk_callback(DADiskRef disk, void* context);
         std::vector<switchkit::OcConfigFile> ocFiles;
         switchkit::OcConfig ocCfg;
         std::string ocErr;
+        std::vector<switchkit::SaveEntry> sdSaves;
+        std::vector<switchkit::SaveEntry> vaultSaves = switchkit::scan_vault_snapshots(switchkit::default_save_vault_root());
         if (sd.valid()) {
             mods = switchkit::scan_mods(sd.mount_path, self->_titleDb);
             ocFiles = switchkit::detect_oc_configs(sd.mount_path);
             if (!ocFiles.empty()) {
                 ocCfg = switchkit::load_oc_config(ocFiles[0].path, self->_titleDb, ocErr);
             }
+            sdSaves = switchkit::scan_jksv_backups(sd.mount_path);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_sd = std::move(sd);
             self->_mods = std::move(mods);
+            self->_sdSaves = std::move(sdSaves);
+            self->_vaultSaves = std::move(vaultSaves);
             if (!self->_sd.valid()) {
                 self->_ocFiles.clear();
                 self->_ocConfig = switchkit::OcConfig{};
@@ -487,12 +502,11 @@ static void da_disk_callback(DADiskRef disk, void* context);
     [self buildSdTabView:sdTab.view];
     [self.tabView addTabViewItem:sdTab];
 
-    // Tab 2..5 placeholders
-    self.jksvInfoLabel = [self addPlaceholderTab:self.tabView
-                                      identifier:@"jksv"
-                                           label:@"Сейвы (JKSV)"
-                                          branch:@"feat/save-vault"
-                                     description:@"Автобэкап JKSV/ с историей версий и кросс-конвертацией сохранений (Stardew Valley, Terraria, Skyrim и др.)."];
+    // Tab 2: Saves (JKSV)
+    NSTabViewItem* saveTab = [[NSTabViewItem alloc] initWithIdentifier:@"jksv"];
+    [self buildSaveTabView:saveTab.view];
+    [self.tabView addTabViewItem:saveTab];
+
     self.albumInfoLabel = [self addPlaceholderTab:self.tabView
                                        identifier:@"album"
                                             label:@"Альбом"
@@ -710,6 +724,23 @@ static void da_disk_callback(DADiskRef disk, void* context);
         items[4].label = [self tr:"Звук" en:"Audio"];
     }
 
+    if (self.saveBackupBtn) {
+        [self.saveSourceSeg setLabel:[self tr:"На SD (JKSV)" en:"On SD (JKSV)"] forSegment:0];
+        [self.saveSourceSeg setLabel:[self tr:"В архиве Mac" en:"Mac Vault"] forSegment:1];
+        self.saveBackupBtn.title = [self tr:"Бэкап всех на Mac" en:"Backup All to Mac"];
+        self.saveRestoreBtn.title = [self tr:"Восстановить на SD" en:"Restore to SD"];
+        self.saveStardewBtn.title = [self tr:"Stardew PC→JKSV..." en:"Stardew PC→JKSV..."];
+        self.saveOpenVaultBtn.title = [self tr:"Открыть Vault" en:"Open Vault"];
+        NSArray<NSTableColumn*>* sCols = self.saveTable.tableColumns;
+        if (sCols.count >= 4) {
+            sCols[0].title = [self tr:"Игра" en:"Game"];
+            sCols[1].title = [self tr:"Бэкап" en:"Backup"];
+            sCols[2].title = [self tr:"Размер" en:"Size"];
+            sCols[3].title = [self tr:"Дата" en:"Modified"];
+        }
+        [self reloadSaveUI];
+    }
+
     if (self.ocAddButton) {
         self.ocAddButton.title = [self tr:"+ Добавить" en:"+ Add"];
         self.ocDeleteButton.title = [self tr:"Удалить" en:"Delete"];
@@ -766,10 +797,6 @@ static void da_disk_callback(DADiskRef disk, void* context);
                                              en:"Waiting for Switch SD..."];
     }
 
-    self.jksvInfoLabel.stringValue = _sd.valid()
-        ? (_sd.has_jksv ? [self tr:"Статус на SD: найдена папка JKSV/" en:"SD status: JKSV/ folder found"]
-                        : [self tr:"Статус на SD: папка JKSV/ не найдена" en:"SD status: JKSV/ folder not found"])
-        : [self tr:"Статус на SD: карта не подключена" en:"SD status: card not connected"];
     self.albumInfoLabel.stringValue = _sd.valid()
         ? (_sd.has_album ? [self tr:"Статус на SD: найдена папка Nintendo/Album" en:"SD status: Nintendo/Album found"]
                          : [self tr:"Статус на SD: папка Nintendo/Album не найдена" en:"SD status: Nintendo/Album not found"])
@@ -780,6 +807,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     [self.modsTable reloadData];
     NSInteger sel = self.modsTable.selectedRow;
     self.revealButton.enabled = (_sd.valid() && !_busy && sel >= 0 && static_cast<size_t>(sel) < _mods.size());
+    [self reloadSaveUI];
     [self reloadOcUI];
 }
 
@@ -789,6 +817,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.tabView = nil;
     self.dropZone = nil;
     self.modsTable = nil;
+    self.saveTable = nil;
     self.ocTable = nil;
 }
 
@@ -963,6 +992,205 @@ static void da_disk_callback(DADiskRef disk, void* context);
             [self refreshSdStateAsyncWithMessage:msg];
         });
     });
+}
+
+- (void)buildSaveTabView:(NSView*)root {
+    self.saveSourceSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"SD", @"Mac"]
+                                                           trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                 target:self
+                                                                 action:@selector(saveSourceChanged:)];
+    self.saveSourceSeg.selectedSegment = 0;
+    self.saveSourceSeg.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.saveBackupBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(saveBackupAll:)];
+    self.saveRestoreBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(saveRestoreSelected:)];
+    self.saveStardewBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(saveConvertStardew:)];
+    self.saveOpenVaultBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(saveOpenVaultFinder:)];
+    for (NSButton* b in @[self.saveBackupBtn, self.saveRestoreBtn, self.saveStardewBtn, self.saveOpenVaultBtn]) {
+        b.translatesAutoresizingMaskIntoConstraints = NO;
+    }
+
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.saveTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
+    self.saveTable.dataSource = self;
+    self.saveTable.delegate = self;
+    self.saveTable.usesAlternatingRowBackgroundColors = YES;
+    self.saveTable.rowHeight = 22.0;
+
+    NSTableColumn* cGame = [[NSTableColumn alloc] initWithIdentifier:@"sv_game"];
+    cGame.width = 180.0;
+    NSTableColumn* cBak = [[NSTableColumn alloc] initWithIdentifier:@"sv_bak"];
+    cBak.width = 260.0;
+    NSTableColumn* cSize = [[NSTableColumn alloc] initWithIdentifier:@"sv_size"];
+    cSize.width = 80.0;
+    NSTableColumn* cDate = [[NSTableColumn alloc] initWithIdentifier:@"sv_date"];
+    cDate.width = 130.0;
+    [self.saveTable addTableColumn:cGame];
+    [self.saveTable addTableColumn:cBak];
+    [self.saveTable addTableColumn:cSize];
+    [self.saveTable addTableColumn:cDate];
+    scroll.documentView = self.saveTable;
+
+    self.saveStatusLabel = [NSTextField labelWithString:@""];
+    self.saveStatusLabel.font = [NSFont systemFontOfSize:11.5];
+    self.saveStatusLabel.textColor = [NSColor secondaryLabelColor];
+    self.saveStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.saveStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [root addSubview:self.saveSourceSeg];
+    [root addSubview:self.saveBackupBtn];
+    [root addSubview:self.saveRestoreBtn];
+    [root addSubview:self.saveStardewBtn];
+    [root addSubview:self.saveOpenVaultBtn];
+    [root addSubview:scroll];
+    [root addSubview:self.saveStatusLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.saveSourceSeg.topAnchor constraintEqualToAnchor:root.topAnchor constant:12.0],
+        [self.saveSourceSeg.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+
+        [self.saveOpenVaultBtn.centerYAnchor constraintEqualToAnchor:self.saveSourceSeg.centerYAnchor],
+        [self.saveOpenVaultBtn.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+
+        [self.saveBackupBtn.topAnchor constraintEqualToAnchor:self.saveSourceSeg.bottomAnchor constant:10.0],
+        [self.saveBackupBtn.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+
+        [self.saveRestoreBtn.centerYAnchor constraintEqualToAnchor:self.saveBackupBtn.centerYAnchor],
+        [self.saveRestoreBtn.leadingAnchor constraintEqualToAnchor:self.saveBackupBtn.trailingAnchor constant:8.0],
+
+        [self.saveStardewBtn.centerYAnchor constraintEqualToAnchor:self.saveBackupBtn.centerYAnchor],
+        [self.saveStardewBtn.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+
+        [scroll.topAnchor constraintEqualToAnchor:self.saveBackupBtn.bottomAnchor constant:10.0],
+        [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+        [scroll.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+        [scroll.bottomAnchor constraintEqualToAnchor:self.saveStatusLabel.topAnchor constant:-8.0],
+
+        [self.saveStatusLabel.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+        [self.saveStatusLabel.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+        [self.saveStatusLabel.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-10.0],
+    ]];
+}
+
+- (const std::vector<switchkit::SaveEntry>&)activeSaveList {
+    return (self.saveSourceSeg && self.saveSourceSeg.selectedSegment == 1) ? _vaultSaves : _sdSaves;
+}
+
+- (void)reloadSaveUI {
+    if (!self.saveTable) return;
+    BOOL onVault = (self.saveSourceSeg.selectedSegment == 1);
+    self.saveBackupBtn.enabled = _sd.valid() && !_busy;
+    self.saveStardewBtn.enabled = _sd.valid() && !_busy;
+    NSInteger sel = self.saveTable.selectedRow;
+    const auto& list = [self activeSaveList];
+    self.saveRestoreBtn.enabled = (onVault && _sd.valid() && !_busy && sel >= 0 && static_cast<size_t>(sel) < list.size());
+
+    if (self.saveStatusLabel.stringValue.length == 0) {
+        self.saveStatusLabel.stringValue = [NSString stringWithFormat:[self tr:"На SD (JKSV): %zu  |  В архиве Mac: %zu"
+                                                                            en:"On SD (JKSV): %zu  |  In Mac Vault: %zu"],
+                                            _sdSaves.size(), _vaultSaves.size()];
+    }
+    [self.saveTable reloadData];
+}
+
+- (void)saveSourceChanged:(id)sender {
+    (void)sender;
+    self.saveStatusLabel.stringValue = @"";
+    [self reloadSaveUI];
+}
+
+- (void)saveBackupAll:(id)sender {
+    (void)sender;
+    if (!_sd.valid() || _busy) return;
+    _busy = YES;
+    std::string sdPath = _sd.mount_path;
+    self.saveStatusLabel.stringValue = [self tr:"Резервное копирование JKSV/ в архив Mac..."
+                                             en:"Backing up JKSV/ to Mac Vault..."];
+    [self reloadSaveUI];
+
+    dispatch_async(_workerQueue, ^{
+        switchkit::VaultSyncReport rep = switchkit::backup_jksv_to_vault(sdPath, switchkit::default_save_vault_root());
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_busy = NO;
+            self.saveStatusLabel.stringValue = rep.error.empty()
+                ? [NSString stringWithFormat:[self tr:"Скопировано: %zu (%@), пропущено дублей: %zu"
+                                                      en:"Copied: %zu (%@), skipped existing: %zu"],
+                   rep.copied, format_size(rep.bytes_copied, self->_lang), rep.skipped]
+                : [NSString stringWithUTF8String:rep.error.c_str()];
+            [self refreshSdStateAsyncWithMessage:nil];
+        });
+    });
+}
+
+- (void)saveRestoreSelected:(id)sender {
+    (void)sender;
+    if (!_sd.valid() || _busy || self.saveSourceSeg.selectedSegment != 1) return;
+    NSInteger row = self.saveTable.selectedRow;
+    if (row < 0 || static_cast<size_t>(row) >= _vaultSaves.size()) return;
+    switchkit::SaveEntry entry = _vaultSaves[static_cast<size_t>(row)];
+    std::string sdPath = _sd.mount_path;
+    _busy = YES;
+    [self reloadSaveUI];
+
+    dispatch_async(_workerQueue, ^{
+        std::string outPath, err;
+        bool ok = switchkit::restore_snapshot_to_sd(entry.path, sdPath, entry.game_name, outPath, err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_busy = NO;
+            self.saveStatusLabel.stringValue = ok
+                ? [NSString stringWithFormat:[self tr:"Восстановлено на SD: %s" en:"Restored to SD: %s"],
+                   outPath.c_str()]
+                : [NSString stringWithUTF8String:err.c_str()];
+            [self refreshSdStateAsyncWithMessage:nil];
+        });
+    });
+}
+
+- (void)saveConvertStardew:(id)sender {
+    (void)sender;
+    if (!_sd.valid() || _busy) return;
+    NSOpenPanel* panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.allowsMultipleSelection = NO;
+    panel.message = [self tr:"Выбери папку фермы Stardew Valley (с файлом SaveGameInfo)"
+                          en:"Choose Stardew Valley farm folder (containing SaveGameInfo)"];
+    if ([panel runModal] != NSModalResponseOK || panel.URLs.count == 0) return;
+
+    std::string pcDir = panel.URLs.firstObject.path.UTF8String;
+    std::string sdPath = _sd.mount_path;
+    _busy = YES;
+    self.saveStatusLabel.stringValue = [self tr:"Конвертация сейва Stardew Valley для JKSV..."
+                                             en:"Converting Stardew Valley save for JKSV..."];
+    [self reloadSaveUI];
+
+    dispatch_async(_workerQueue, ^{
+        std::string outZip, err;
+        bool ok = switchkit::convert_stardew_pc_to_jksv(pcDir, sdPath, outZip, err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_busy = NO;
+            self.saveStatusLabel.stringValue = ok
+                ? [NSString stringWithFormat:[self tr:"Готово для JKSV: %s" en:"Ready for JKSV: %s"],
+                   outZip.c_str()]
+                : [NSString stringWithUTF8String:err.c_str()];
+            [self refreshSdStateAsyncWithMessage:nil];
+        });
+    });
+}
+
+- (void)saveOpenVaultFinder:(id)sender {
+    (void)sender;
+    std::string root = switchkit::default_save_vault_root();
+    NSString* nsRoot = [NSString stringWithUTF8String:root.c_str()];
+    [[NSFileManager defaultManager] createDirectoryAtPath:nsRoot
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:nil];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:nsRoot]];
 }
 
 - (NSPopUpButton*)makeClockPopup {
@@ -1419,10 +1647,37 @@ static void da_disk_callback(DADiskRef disk, void* context);
     if (tableView == self.ocTable) {
         return static_cast<NSInteger>(_ocConfig.profiles.size());
     }
+    if (tableView == self.saveTable) {
+        return static_cast<NSInteger>([self activeSaveList].size());
+    }
     return static_cast<NSInteger>(_mods.size());
 }
 
 - (NSView*)tableView:(NSTableView*)tableView viewForTableColumn:(NSTableColumn*)tableColumn row:(NSInteger)row {
+    if (tableView == self.saveTable) {
+        const auto& list = [self activeSaveList];
+        if (row < 0 || static_cast<size_t>(row) >= list.size()) return nil;
+        const switchkit::SaveEntry& s = list[static_cast<size_t>(row)];
+        NSTextField* tf = [tableView makeViewWithIdentifier:@"svtxt" owner:self];
+        if (!tf) {
+            tf = [NSTextField labelWithString:@""];
+            tf.identifier = @"svtxt";
+            tf.lineBreakMode = NSLineBreakByTruncatingTail;
+            tf.font = [NSFont systemFontOfSize:11.5];
+        }
+        NSString* cid = tableColumn.identifier;
+        if ([cid isEqualToString:@"sv_game"]) {
+            tf.stringValue = [NSString stringWithUTF8String:s.game_name.c_str()];
+        } else if ([cid isEqualToString:@"sv_bak"]) {
+            tf.stringValue = [NSString stringWithUTF8String:s.backup_name.c_str()];
+        } else if ([cid isEqualToString:@"sv_size"]) {
+            tf.stringValue = format_size(s.size_bytes, _lang);
+        } else if ([cid isEqualToString:@"sv_date"]) {
+            tf.stringValue = [NSString stringWithUTF8String:s.modified_str.c_str()];
+        }
+        return tf;
+    }
+
     if (tableView == self.ocTable) {
         if (row < 0 || static_cast<size_t>(row) >= _ocConfig.profiles.size()) return nil;
         const switchkit::OcProfile& p = _ocConfig.profiles[static_cast<size_t>(row)];
@@ -1490,6 +1745,13 @@ static void da_disk_callback(DADiskRef disk, void* context);
     NSTableView* tv = notification.object;
     if (tv == self.ocTable) {
         [self syncOcControlsFromSelectedProfile];
+        return;
+    }
+    if (tv == self.saveTable) {
+        NSInteger srow = self.saveTable.selectedRow;
+        BOOL onVault = (self.saveSourceSeg.selectedSegment == 1);
+        const auto& list = [self activeSaveList];
+        self.saveRestoreBtn.enabled = (onVault && _sd.valid() && !_busy && srow >= 0 && static_cast<size_t>(srow) < list.size());
         return;
     }
     NSInteger row = self.modsTable.selectedRow;
