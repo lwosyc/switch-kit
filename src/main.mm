@@ -2,6 +2,7 @@
 #import <DiskArbitration/DiskArbitration.h>
 
 #include "album_core.hpp"
+#include "audio_bridge.hpp"
 #include "i18n.hpp"
 #include "oc_core.hpp"
 #include "save_vault.hpp"
@@ -162,6 +163,7 @@ NSString* mod_type_string(const switchkit::ModEntry& m, switchkit::Lang lang) {
 @property (nonatomic, strong) NSMenuItem* cleanMenuItem;
 @property (nonatomic, strong) NSMenuItem* ejectMenuItem;
 @property (nonatomic, strong) NSMenuItem* updateDbMenuItem;
+@property (nonatomic, strong) NSMenuItem* audioMenuItem;
 @property (nonatomic, strong) NSMenuItem* autostartMenuItem;
 @property (nonatomic, strong) NSMenuItem* langMenuItem;
 @property (nonatomic, strong) NSMenuItem* langRuItem;
@@ -197,7 +199,16 @@ NSString* mod_type_string(const switchkit::ModEntry& m, switchkit::Lang lang) {
 @property (nonatomic, strong) NSImageView* albumPreview;
 @property (nonatomic, strong) NSTextField* albumStatusLabel;
 
-@property (nonatomic, strong) NSTextField* audioInfoLabel;
+@property (nonatomic, strong) NSSegmentedControl* audioModeSeg;
+@property (nonatomic, strong) NSPopUpButton* audioDevicePopup;
+@property (nonatomic, strong) NSButton* audioRefreshBtn;
+@property (nonatomic, strong) NSTextField* audioIpField;
+@property (nonatomic, strong) NSTextField* audioPortField;
+@property (nonatomic, strong) NSSlider* audioGainSlider;
+@property (nonatomic, strong) NSButton* audioToggleBtn;
+@property (nonatomic, strong) NSLevelIndicator* audioLevelBar;
+@property (nonatomic, strong) NSTextField* audioStatusLabel;
+@property (nonatomic, strong) NSTimer* audioMeterTimer;
 
 @property (nonatomic, strong) NSPopUpButton* ocModelPopup;
 @property (nonatomic, strong) NSPopUpButton* ocFilePopup;
@@ -252,6 +263,8 @@ static void da_disk_callback(DADiskRef disk, void* context);
     std::vector<switchkit::SaveEntry> _vaultSaves;
     std::unordered_map<std::string, std::string> _albumHashMap;
     std::vector<switchkit::AlbumItem> _albumItems;
+    switchkit::AudioBridge _audioBridge;
+    std::vector<switchkit::AudioInputDevice> _audioDevices;
 }
 
 - (NSString*)tr:(const char*)ru en:(const char*)en {
@@ -290,6 +303,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
 
 - (void)applicationWillTerminate:(NSNotification*)notification {
     (void)notification;
+    _audioBridge.stop();
     if (_daSession) {
         DASessionUnscheduleFromRunLoop(_daSession, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
         CFRelease(_daSession);
@@ -336,6 +350,11 @@ static void da_disk_callback(DADiskRef disk, void* context);
                                                 keyEquivalent:@""];
     self.updateDbMenuItem.target = self;
 
+    self.audioMenuItem = [[NSMenuItem alloc] initWithTitle:@""
+                                                    action:@selector(audioToggleAction:)
+                                             keyEquivalent:@""];
+    self.audioMenuItem.target = self;
+
     self.autostartMenuItem = [[NSMenuItem alloc] initWithTitle:@""
                                                         action:@selector(toggleAutostartAction:)
                                                  keyEquivalent:@""];
@@ -363,6 +382,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     [self.menu addItem:self.ejectMenuItem];
     [self.menu addItem:[NSMenuItem separatorItem]];
     [self.menu addItem:self.updateDbMenuItem];
+    [self.menu addItem:self.audioMenuItem];
     [self.menu addItem:self.autostartMenuItem];
     [self.menu addItem:self.langMenuItem];
     [self.menu addItem:[NSMenuItem separatorItem]];
@@ -378,6 +398,9 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.cleanMenuItem.title = [self tr:"Очистить ._* мусор на SD" en:"Clean ._* Junk on SD"];
     self.ejectMenuItem.title = [self tr:"Очистить и извлечь SD" en:"Clean & Eject SD"];
     self.updateDbMenuItem.title = [self tr:"Обновить базу TitleDB" en:"Update TitleDB"];
+    self.audioMenuItem.title = _audioBridge.is_running()
+        ? [self tr:"Звук Switch: ВКЛ (остановить)" en:"Switch Audio: ON (Stop)"]
+        : [self tr:"Звук Switch: ВЫКЛ (запустить)" en:"Switch Audio: OFF (Start)"];
     self.autostartMenuItem.title = [self tr:"Автозапуск при входе" en:"Launch at Login"];
     self.langMenuItem.title = [self tr:"Язык / Language" en:"Language / Язык"];
     self.langRuItem.state = (_lang == switchkit::Lang::Ru) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -530,11 +553,10 @@ static void da_disk_callback(DADiskRef disk, void* context);
     NSTabViewItem* ocTab = [[NSTabViewItem alloc] initWithIdentifier:@"oc"];
     [self buildOcTabView:ocTab.view];
     [self.tabView addTabViewItem:ocTab];
-    self.audioInfoLabel = [self addPlaceholderTab:self.tabView
-                                       identifier:@"audio"
-                                            label:@"Звук"
-                                           branch:@"feat/audio-bridge"
-                                      description:@"Лёгкий аудио-мост Switch → Mac (SysDVR audio-only / USB Line-In) для вывода звука в общие наушники без BT-лимита."];
+
+    NSTabViewItem* audioTab = [[NSTabViewItem alloc] initWithIdentifier:@"audio"];
+    [self buildAudioTabView:audioTab.view];
+    [self.tabView addTabViewItem:audioTab];
     [self applyLanguageToWindow];
 }
 
@@ -794,6 +816,13 @@ static void da_disk_callback(DADiskRef disk, void* context);
         }
         [self reloadOcUI];
     }
+
+    if (self.audioToggleBtn) {
+        [self.audioModeSeg setLabel:[self tr:"USB / Line-In (CoreAudio)" en:"USB / Line-In (CoreAudio)"] forSegment:0];
+        [self.audioModeSeg setLabel:[self tr:"SysDVR Audio (TCP Wi-Fi)" en:"SysDVR Audio (TCP Wi-Fi)"] forSegment:1];
+        self.audioRefreshBtn.title = [self tr:"Обновить устройства" en:"Refresh Devices"];
+        [self reloadAudioUI];
+    }
 }
 
 - (void)reloadWindowUI {
@@ -827,19 +856,19 @@ static void da_disk_callback(DADiskRef disk, void* context);
                                              en:"Waiting for Switch SD..."];
     }
 
-    self.audioInfoLabel.stringValue = [self tr:"Статус на Mac: ожидание реализации аудио-моста"
-                                            en:"Mac status: waiting for audio bridge implementation"];
-
     [self.modsTable reloadData];
     NSInteger sel = self.modsTable.selectedRow;
     self.revealButton.enabled = (_sd.valid() && !_busy && sel >= 0 && static_cast<size_t>(sel) < _mods.size());
     [self reloadSaveUI];
     [self reloadAlbumUI];
     [self reloadOcUI];
+    [self reloadAudioUI];
 }
 
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
+    [self.audioMeterTimer invalidate];
+    self.audioMeterTimer = nil;
     self.window = nil;
     self.tabView = nil;
     self.dropZone = nil;
@@ -848,6 +877,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.albumTable = nil;
     self.albumPreview = nil;
     self.ocTable = nil;
+    self.audioToggleBtn = nil;
 }
 
 - (void)openMainWindow:(id)sender {
@@ -1415,6 +1445,207 @@ static void da_disk_callback(DADiskRef disk, void* context);
                                                attributes:nil
                                                     error:nil];
     [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:nsRoot]];
+}
+
+- (void)buildAudioTabView:(NSView*)root {
+    self.audioModeSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"Line-In", @"SysDVR"]
+                                                          trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                target:self
+                                                                action:@selector(audioModeChanged:)];
+    self.audioModeSeg.selectedSegment = 0;
+    self.audioModeSeg.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioDevicePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    self.audioDevicePopup.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioRefreshBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(audioRefreshDevices:)];
+    self.audioRefreshBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioIpField = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    self.audioIpField.placeholderString = @"192.168.1.7";
+    self.audioIpField.stringValue = @"192.168.1.7";
+    self.audioIpField.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioPortField = [[NSTextField alloc] initWithFrame:NSZeroRect];
+    self.audioPortField.placeholderString = @"9922";
+    self.audioPortField.stringValue = @"9922";
+    self.audioPortField.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioGainSlider = [NSSlider sliderWithValue:1.0 minValue:0.0 maxValue:1.5 target:self action:@selector(audioGainChanged:)];
+    self.audioGainSlider.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioLevelBar = [[NSLevelIndicator alloc] initWithFrame:NSZeroRect];
+    self.audioLevelBar.minValue = 0.0;
+    self.audioLevelBar.maxValue = 1.0;
+    self.audioLevelBar.warningValue = 0.7;
+    self.audioLevelBar.criticalValue = 0.92;
+    self.audioLevelBar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioToggleBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(audioToggleAction:)];
+    self.audioToggleBtn.bezelStyle = NSBezelStyleRounded;
+    self.audioToggleBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.audioStatusLabel = [NSTextField wrappingLabelWithString:@""];
+    self.audioStatusLabel.font = [NSFont systemFontOfSize:12.0];
+    self.audioStatusLabel.textColor = [NSColor secondaryLabelColor];
+    self.audioStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [root addSubview:self.audioModeSeg];
+    [root addSubview:self.audioDevicePopup];
+    [root addSubview:self.audioRefreshBtn];
+    [root addSubview:self.audioIpField];
+    [root addSubview:self.audioPortField];
+    [root addSubview:self.audioGainSlider];
+    [root addSubview:self.audioLevelBar];
+    [root addSubview:self.audioToggleBtn];
+    [root addSubview:self.audioStatusLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.audioModeSeg.topAnchor constraintEqualToAnchor:root.topAnchor constant:20.0],
+        [self.audioModeSeg.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+
+        [self.audioDevicePopup.topAnchor constraintEqualToAnchor:self.audioModeSeg.bottomAnchor constant:16.0],
+        [self.audioDevicePopup.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+        [self.audioDevicePopup.widthAnchor constraintEqualToConstant:340.0],
+
+        [self.audioRefreshBtn.centerYAnchor constraintEqualToAnchor:self.audioDevicePopup.centerYAnchor],
+        [self.audioRefreshBtn.leadingAnchor constraintEqualToAnchor:self.audioDevicePopup.trailingAnchor constant:10.0],
+
+        [self.audioIpField.topAnchor constraintEqualToAnchor:self.audioDevicePopup.bottomAnchor constant:12.0],
+        [self.audioIpField.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+        [self.audioIpField.widthAnchor constraintEqualToConstant:200.0],
+
+        [self.audioPortField.centerYAnchor constraintEqualToAnchor:self.audioIpField.centerYAnchor],
+        [self.audioPortField.leadingAnchor constraintEqualToAnchor:self.audioIpField.trailingAnchor constant:8.0],
+        [self.audioPortField.widthAnchor constraintEqualToConstant:80.0],
+
+        [self.audioGainSlider.topAnchor constraintEqualToAnchor:self.audioIpField.bottomAnchor constant:16.0],
+        [self.audioGainSlider.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+        [self.audioGainSlider.widthAnchor constraintEqualToConstant:280.0],
+
+        [self.audioLevelBar.topAnchor constraintEqualToAnchor:self.audioGainSlider.bottomAnchor constant:12.0],
+        [self.audioLevelBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+        [self.audioLevelBar.widthAnchor constraintEqualToConstant:280.0],
+        [self.audioLevelBar.heightAnchor constraintEqualToConstant:14.0],
+
+        [self.audioToggleBtn.topAnchor constraintEqualToAnchor:self.audioLevelBar.bottomAnchor constant:18.0],
+        [self.audioToggleBtn.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+
+        [self.audioStatusLabel.topAnchor constraintEqualToAnchor:self.audioToggleBtn.bottomAnchor constant:12.0],
+        [self.audioStatusLabel.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:20.0],
+        [self.audioStatusLabel.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-20.0],
+    ]];
+
+    [self audioRefreshDevices:nil];
+}
+
+- (void)audioRefreshDevices:(id)sender {
+    (void)sender;
+    _audioDevices = switchkit::list_input_audio_devices();
+    if (!self.audioDevicePopup) return;
+    [self.audioDevicePopup removeAllItems];
+    if (_audioDevices.empty()) {
+        [self.audioDevicePopup addItemWithTitle:[self tr:"Аудиовходы не найдены" en:"No audio inputs found"]];
+        self.audioDevicePopup.enabled = NO;
+    } else {
+        for (const auto& d : _audioDevices) {
+            [self.audioDevicePopup addItemWithTitle:[NSString stringWithUTF8String:d.name.c_str()]];
+        }
+        self.audioDevicePopup.enabled = YES;
+    }
+}
+
+- (void)audioModeChanged:(id)sender {
+    (void)sender;
+    [self reloadAudioUI];
+}
+
+- (void)audioGainChanged:(id)sender {
+    (void)sender;
+    _audioBridge.set_gain(self.audioGainSlider.floatValue);
+}
+
+- (void)reloadAudioUI {
+    if (!self.audioToggleBtn) return;
+    BOOL sysdvr = (self.audioModeSeg.selectedSegment == 1);
+    self.audioDevicePopup.enabled = !sysdvr && !_audioBridge.is_running() && !_audioDevices.empty();
+    self.audioRefreshBtn.enabled = !sysdvr && !_audioBridge.is_running();
+    self.audioIpField.enabled = sysdvr && !_audioBridge.is_running();
+    self.audioPortField.enabled = sysdvr && !_audioBridge.is_running();
+
+    self.audioToggleBtn.title = _audioBridge.is_running()
+        ? [self tr:"Остановить аудио-мост" en:"Stop Audio Bridge"]
+        : [self tr:"Запустить аудио-мост" en:"Start Audio Bridge"];
+
+    std::string st = _audioBridge.status_text();
+    if (st.empty()) {
+        self.audioStatusLabel.stringValue = [self tr:"Готов: выводит звук Switch в текущее устройство macOS (например, G435)."
+                                                  en:"Ready: routes Switch audio to current macOS output (e.g. G435)."];
+    } else {
+        self.audioStatusLabel.stringValue = [NSString stringWithUTF8String:st.c_str()];
+    }
+    self.audioLevelBar.doubleValue = _audioBridge.peak_level();
+}
+
+- (void)audioToggleAction:(id)sender {
+    (void)sender;
+    if (_audioBridge.is_running()) {
+        _audioBridge.stop();
+        [self.audioMeterTimer invalidate];
+        self.audioMeterTimer = nil;
+        [self applyLanguageToMenu];
+        [self reloadAudioUI];
+        return;
+    }
+
+    std::string err;
+    bool ok = false;
+    BOOL sysdvr = (self.audioModeSeg && self.audioModeSeg.selectedSegment == 1);
+    if (sysdvr) {
+        std::string ip = self.audioIpField ? self.audioIpField.stringValue.UTF8String : "192.168.1.7";
+        uint16_t port = self.audioPortField ? static_cast<uint16_t>(self.audioPortField.intValue) : 9922;
+        if (port == 0) port = 9922;
+        ok = _audioBridge.start_sysdvr_tcp(ip, port, _lang, err);
+    } else {
+        std::string uid;
+        if (self.audioDevicePopup) {
+            NSInteger idx = self.audioDevicePopup.indexOfSelectedItem;
+            if (idx >= 0 && static_cast<size_t>(idx) < _audioDevices.size()) {
+                uid = _audioDevices[static_cast<size_t>(idx)].uid;
+            }
+        }
+        ok = _audioBridge.start_line_in(uid, _lang, err);
+    }
+
+    if (!ok && self.audioStatusLabel) {
+        self.audioStatusLabel.stringValue = [NSString stringWithUTF8String:err.c_str()];
+    } else if (ok && self.window && !self.audioMeterTimer) {
+        self.audioMeterTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
+                                                                target:self
+                                                              selector:@selector(audioMeterTick:)
+                                                              userInfo:nil
+                                                               repeats:YES];
+    }
+    [self applyLanguageToMenu];
+    [self reloadAudioUI];
+}
+
+- (void)audioMeterTick:(NSTimer*)timer {
+    (void)timer;
+    if (!_audioBridge.is_running()) {
+        [self.audioMeterTimer invalidate];
+        self.audioMeterTimer = nil;
+        [self applyLanguageToMenu];
+        [self reloadAudioUI];
+        return;
+    }
+    if (self.audioLevelBar) {
+        self.audioLevelBar.doubleValue = _audioBridge.peak_level();
+        std::string st = _audioBridge.status_text();
+        if (!st.empty()) {
+            self.audioStatusLabel.stringValue = [NSString stringWithUTF8String:st.c_str()];
+        }
+    }
 }
 
 - (NSPopUpButton*)makeClockPopup {
