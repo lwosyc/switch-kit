@@ -7,8 +7,9 @@ APP_NAME := SwitchKit
 APP_DIR := build/$(APP_NAME).app
 BIN := $(APP_DIR)/Contents/MacOS/$(APP_NAME)
 TEST_BIN := build/test_sd_core
+TEST_OC_BIN := build/test_oc_core
 
-CORE_SRCS := src/title_db.cpp src/sd_core.cpp
+CORE_SRCS := src/title_db.cpp src/sd_core.cpp src/oc_core.cpp
 
 .PHONY: all app test install clean
 
@@ -18,15 +19,18 @@ app:
 	mkdir -p "$(APP_DIR)/Contents/MacOS" "$(APP_DIR)/Contents/Resources"
 	$(CXX) $(CXXFLAGS) -c src/title_db.cpp -o build/title_db.o
 	$(CXX) $(CXXFLAGS) -c src/sd_core.cpp -o build/sd_core.o
+	$(CXX) $(CXXFLAGS) -c src/oc_core.cpp -o build/oc_core.o
 	$(CXX) $(OBJCXXFLAGS) -c src/main.mm -o build/main.o
-	$(CXX) $(OBJCXXFLAGS) build/title_db.o build/sd_core.o build/main.o $(FRAMEWORKS) -o "$(BIN)"
+	$(CXX) $(OBJCXXFLAGS) build/title_db.o build/sd_core.o build/oc_core.o build/main.o $(FRAMEWORKS) -o "$(BIN)"
 	cp Info.plist "$(APP_DIR)/Contents/Info.plist"
 	codesign --force --deep --sign - "$(APP_DIR)"
 
 test:
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -Isrc $(CORE_SRCS) tests/test_sd_core.cpp -o "$(TEST_BIN)"
+	$(CXX) $(CXXFLAGS) -Isrc src/title_db.cpp src/sd_core.cpp tests/test_sd_core.cpp -o "$(TEST_BIN)"
 	"./$(TEST_BIN)"
+	$(CXX) $(CXXFLAGS) -Isrc src/title_db.cpp src/oc_core.cpp tests/test_oc_core.cpp -o "$(TEST_OC_BIN)"
+	"./$(TEST_OC_BIN)"
 
 install: app
 	rm -rf "/Applications/$(APP_NAME).app"
