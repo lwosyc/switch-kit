@@ -2,6 +2,7 @@
 #import <DiskArbitration/DiskArbitration.h>
 
 #include "i18n.hpp"
+#include "oc_core.hpp"
 #include "sd_core.hpp"
 #include "title_db.hpp"
 
@@ -180,8 +181,37 @@ NSString* mod_type_string(const switchkit::ModEntry& m, switchkit::Lang lang) {
 
 @property (nonatomic, strong) NSTextField* jksvInfoLabel;
 @property (nonatomic, strong) NSTextField* albumInfoLabel;
-@property (nonatomic, strong) NSTextField* ocInfoLabel;
 @property (nonatomic, strong) NSTextField* audioInfoLabel;
+
+@property (nonatomic, strong) NSPopUpButton* ocModelPopup;
+@property (nonatomic, strong) NSPopUpButton* ocFilePopup;
+@property (nonatomic, strong) NSButton* ocAddButton;
+@property (nonatomic, strong) NSButton* ocDeleteButton;
+@property (nonatomic, strong) NSButton* ocSaveButton;
+@property (nonatomic, strong) NSTableView* ocTable;
+@property (nonatomic, strong) NSTextField* ocSelectedTitleLabel;
+@property (nonatomic, strong) NSTextField* ocWarningLabel;
+@property (nonatomic, strong) NSButton* ocPresetStockBtn;
+@property (nonatomic, strong) NSButton* ocPresetBatteryBtn;
+@property (nonatomic, strong) NSButton* ocPresetBalancedBtn;
+@property (nonatomic, strong) NSButton* ocPreset60Btn;
+@property (nonatomic, strong) NSButton* ocPresetMaxBtn;
+@property (nonatomic, strong) NSTextField* ocHandheldLbl;
+@property (nonatomic, strong) NSTextField* ocChargingLbl;
+@property (nonatomic, strong) NSTextField* ocOfficialLbl;
+@property (nonatomic, strong) NSTextField* ocDockedLbl;
+@property (nonatomic, strong) NSPopUpButton* ocHhCpu;
+@property (nonatomic, strong) NSPopUpButton* ocHhGpu;
+@property (nonatomic, strong) NSPopUpButton* ocHhMem;
+@property (nonatomic, strong) NSPopUpButton* ocChCpu;
+@property (nonatomic, strong) NSPopUpButton* ocChGpu;
+@property (nonatomic, strong) NSPopUpButton* ocChMem;
+@property (nonatomic, strong) NSPopUpButton* ocOfCpu;
+@property (nonatomic, strong) NSPopUpButton* ocOfGpu;
+@property (nonatomic, strong) NSPopUpButton* ocOfMem;
+@property (nonatomic, strong) NSPopUpButton* ocDkCpu;
+@property (nonatomic, strong) NSPopUpButton* ocDkGpu;
+@property (nonatomic, strong) NSPopUpButton* ocDkMem;
 
 @property (nonatomic, assign) DASessionRef daSession;
 @property (nonatomic, strong) dispatch_queue_t workerQueue;
@@ -197,6 +227,11 @@ static void da_disk_callback(DADiskRef disk, void* context);
     switchkit::SdVolumeInfo _sd;
     std::vector<switchkit::ModEntry> _mods;
     switchkit::Lang _lang;
+    switchkit::SwitchModel _switchModel;
+    std::vector<switchkit::OcConfigFile> _ocFiles;
+    size_t _selectedOcFileIdx;
+    switchkit::OcConfig _ocConfig;
+    std::string _ocLoadedSdPath;
 }
 
 - (NSString*)tr:(const char*)ru en:(const char*)en {
@@ -212,6 +247,12 @@ static void da_disk_callback(DADiskRef disk, void* context);
     } else {
         NSString* pref = [NSLocale preferredLanguages].firstObject;
         _lang = [pref hasPrefix:@"ru"] ? switchkit::Lang::Ru : switchkit::Lang::En;
+    }
+    NSInteger modelRaw = [[NSUserDefaults standardUserDefaults] integerForKey:@"switchModel"];
+    if (modelRaw >= 0 && modelRaw <= 3) {
+        _switchModel = static_cast<switchkit::SwitchModel>(modelRaw);
+    } else {
+        _switchModel = switchkit::SwitchModel::MarikoV2;
     }
 }
 
@@ -391,12 +432,30 @@ static void da_disk_callback(DADiskRef disk, void* context);
     dispatch_async(_workerQueue, ^{
         switchkit::SdVolumeInfo sd = switchkit::detect_switch_sd("/Volumes");
         std::vector<switchkit::ModEntry> mods;
+        std::vector<switchkit::OcConfigFile> ocFiles;
+        switchkit::OcConfig ocCfg;
+        std::string ocErr;
         if (sd.valid()) {
             mods = switchkit::scan_mods(sd.mount_path, self->_titleDb);
+            ocFiles = switchkit::detect_oc_configs(sd.mount_path);
+            if (!ocFiles.empty()) {
+                ocCfg = switchkit::load_oc_config(ocFiles[0].path, self->_titleDb, ocErr);
+            }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_sd = std::move(sd);
             self->_mods = std::move(mods);
+            if (!self->_sd.valid()) {
+                self->_ocFiles.clear();
+                self->_ocConfig = switchkit::OcConfig{};
+                self->_selectedOcFileIdx = 0;
+                self->_ocLoadedSdPath.clear();
+            } else if (self->_ocLoadedSdPath != self->_sd.mount_path || self->_ocFiles.size() != ocFiles.size()) {
+                self->_ocFiles = std::move(ocFiles);
+                self->_selectedOcFileIdx = 0;
+                self->_ocConfig = std::move(ocCfg);
+                self->_ocLoadedSdPath = self->_sd.mount_path;
+            }
             if (msg) self.statusMessage = msg;
             [self updateStatusBadge];
             [self reloadWindowUI];
@@ -439,11 +498,9 @@ static void da_disk_callback(DADiskRef disk, void* context);
                                             label:@"Альбом"
                                            branch:@"feat/album-sync"
                                       description:@"Выгрузка скриншотов и клипов из Nintendo/Album с расшифровкой Title ID и раскладкой по папкам игр."];
-    self.ocInfoLabel = [self addPlaceholderTab:self.tabView
-                                    identifier:@"oc"
-                                         label:@"Разгон (OC)"
-                                        branch:@"feat/oc-editor"
-                                   description:@"Графический редактор профилей sys-clk / Horizon OC под Mariko/OLED/Erista/Lite с учётом модов 60 FPS и 21:9."];
+    NSTabViewItem* ocTab = [[NSTabViewItem alloc] initWithIdentifier:@"oc"];
+    [self buildOcTabView:ocTab.view];
+    [self.tabView addTabViewItem:ocTab];
     self.audioInfoLabel = [self addPlaceholderTab:self.tabView
                                        identifier:@"audio"
                                             label:@"Звук"
@@ -652,6 +709,30 @@ static void da_disk_callback(DADiskRef disk, void* context);
         items[3].label = [self tr:"Разгон (OC)" en:"OC Editor"];
         items[4].label = [self tr:"Звук" en:"Audio"];
     }
+
+    if (self.ocAddButton) {
+        self.ocAddButton.title = [self tr:"+ Добавить" en:"+ Add"];
+        self.ocDeleteButton.title = [self tr:"Удалить" en:"Delete"];
+        self.ocSaveButton.title = [self tr:"Сохранить" en:"Save"];
+        self.ocPresetStockBtn.title = [self tr:"Сток" en:"Stock"];
+        self.ocPresetBatteryBtn.title = [self tr:"Батарея" en:"Battery"];
+        self.ocPresetBalancedBtn.title = [self tr:"Баланс" en:"Balanced"];
+        self.ocPreset60Btn.title = @"60 FPS";
+        self.ocPresetMaxBtn.title = [self tr:"Макс." en:"Max Safe"];
+        self.ocHandheldLbl.stringValue = [self tr:"Портатив (CPU / GPU / RAM):" en:"Handheld (CPU / GPU / RAM):"];
+        self.ocChargingLbl.stringValue = [self tr:"Зарядка (CPU / GPU / RAM):" en:"Charging (CPU / GPU / RAM):"];
+        self.ocOfficialLbl.stringValue = [self tr:"Родная 15V (CPU / GPU / RAM):" en:"Official 15V (CPU / GPU / RAM):"];
+        self.ocDockedLbl.stringValue = switchkit::model_supports_dock(_switchModel)
+            ? [self tr:"Док (CPU / GPU / RAM):" en:"Docked (CPU / GPU / RAM):"]
+            : [self tr:"Док (недоступен на Lite):" en:"Docked (N/A on Lite):"];
+        NSArray<NSTableColumn*>* ocCols = self.ocTable.tableColumns;
+        if (ocCols.count >= 3) {
+            ocCols[0].title = [self tr:"Игра" en:"Game"];
+            ocCols[1].title = [self tr:"Портатив" en:"Handheld"];
+            ocCols[2].title = [self tr:"Док" en:"Docked"];
+        }
+        [self reloadOcUI];
+    }
 }
 
 - (void)reloadWindowUI {
@@ -693,16 +774,13 @@ static void da_disk_callback(DADiskRef disk, void* context);
         ? (_sd.has_album ? [self tr:"Статус на SD: найдена папка Nintendo/Album" en:"SD status: Nintendo/Album found"]
                          : [self tr:"Статус на SD: папка Nintendo/Album не найдена" en:"SD status: Nintendo/Album not found"])
         : [self tr:"Статус на SD: карта не подключена" en:"SD status: card not connected"];
-    self.ocInfoLabel.stringValue = _sd.valid()
-        ? (_sd.has_sysclk ? [self tr:"Статус на SD: найден config/sys-clk/config.ini" en:"SD status: config/sys-clk/config.ini found"]
-                          : [self tr:"Статус на SD: config/sys-clk/config.ini не найден" en:"SD status: config/sys-clk/config.ini not found"])
-        : [self tr:"Статус на SD: карта не подключена" en:"SD status: card not connected"];
     self.audioInfoLabel.stringValue = [self tr:"Статус на Mac: ожидание реализации аудио-моста"
                                             en:"Mac status: waiting for audio bridge implementation"];
 
     [self.modsTable reloadData];
     NSInteger sel = self.modsTable.selectedRow;
     self.revealButton.enabled = (_sd.valid() && !_busy && sel >= 0 && static_cast<size_t>(sel) < _mods.size());
+    [self reloadOcUI];
 }
 
 - (void)windowWillClose:(NSNotification*)notification {
@@ -711,6 +789,7 @@ static void da_disk_callback(DADiskRef disk, void* context);
     self.tabView = nil;
     self.dropZone = nil;
     self.modsTable = nil;
+    self.ocTable = nil;
 }
 
 - (void)openMainWindow:(id)sender {
@@ -886,12 +965,489 @@ static void da_disk_callback(DADiskRef disk, void* context);
     });
 }
 
+- (NSPopUpButton*)makeClockPopup {
+    NSPopUpButton* pop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    pop.controlSize = NSControlSizeSmall;
+    pop.font = [NSFont systemFontOfSize:11.5];
+    pop.target = self;
+    pop.action = @selector(ocClockChanged:);
+    pop.translatesAutoresizingMaskIntoConstraints = NO;
+    return pop;
+}
+
+- (void)fillPopup:(NSPopUpButton*)pop values:(const std::vector<int>&)vals selected:(int)selVal {
+    [pop removeAllItems];
+    NSInteger selectIdx = 0;
+    for (size_t i = 0; i < vals.size(); ++i) {
+        int v = vals[i];
+        NSString* title = (v == 0) ? [self tr:"Сток" en:"Stock"] : [NSString stringWithFormat:@"%d", v];
+        [pop addItemWithTitle:title];
+        pop.lastItem.tag = v;
+        if (v == selVal) selectIdx = static_cast<NSInteger>(i);
+    }
+    if (selVal > 0 && pop.itemArray[selectIdx].tag != selVal) {
+        [pop addItemWithTitle:[NSString stringWithFormat:@"%d", selVal]];
+        pop.lastItem.tag = selVal;
+        selectIdx = pop.numberOfItems - 1;
+    }
+    [pop selectItemAtIndex:selectIdx];
+}
+
+- (void)buildOcTabView:(NSView*)root {
+    self.ocModelPopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [self.ocModelPopup addItemsWithTitles:@[
+        @"Switch v1 (Erista)",
+        @"Switch v2 (Mariko)",
+        @"Switch Lite",
+        @"Switch OLED",
+    ]];
+    [self.ocModelPopup selectItemAtIndex:static_cast<NSInteger>(_switchModel)];
+    self.ocModelPopup.target = self;
+    self.ocModelPopup.action = @selector(ocModelChanged:);
+    self.ocModelPopup.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.ocFilePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    self.ocFilePopup.target = self;
+    self.ocFilePopup.action = @selector(ocFileChanged:);
+    self.ocFilePopup.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.ocAddButton = [NSButton buttonWithTitle:@"" target:self action:@selector(ocAddProfile:)];
+    self.ocAddButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.ocDeleteButton = [NSButton buttonWithTitle:@"" target:self action:@selector(ocDeleteProfile:)];
+    self.ocDeleteButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.ocSaveButton = [NSButton buttonWithTitle:@"" target:self action:@selector(ocSaveConfig:)];
+    self.ocSaveButton.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.ocTable = [[NSTableView alloc] initWithFrame:NSZeroRect];
+    self.ocTable.dataSource = self;
+    self.ocTable.delegate = self;
+    self.ocTable.usesAlternatingRowBackgroundColors = YES;
+    self.ocTable.rowHeight = 22.0;
+
+    NSTableColumn* cGame = [[NSTableColumn alloc] initWithIdentifier:@"oc_game"];
+    cGame.width = 165.0;
+    cGame.minWidth = 100.0;
+    NSTableColumn* cHh = [[NSTableColumn alloc] initWithIdentifier:@"oc_hh"];
+    cHh.width = 95.0;
+    NSTableColumn* cDk = [[NSTableColumn alloc] initWithIdentifier:@"oc_dk"];
+    cDk.width = 95.0;
+    [self.ocTable addTableColumn:cGame];
+    [self.ocTable addTableColumn:cHh];
+    [self.ocTable addTableColumn:cDk];
+    scroll.documentView = self.ocTable;
+
+    NSView* detail = [[NSView alloc] initWithFrame:NSZeroRect];
+    detail.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.ocSelectedTitleLabel = [NSTextField labelWithString:@"—"];
+    self.ocSelectedTitleLabel.font = [NSFont boldSystemFontOfSize:13.0];
+    self.ocSelectedTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.ocSelectedTitleLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                                        forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.ocSelectedTitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.ocPresetStockBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(ocPresetClicked:)];
+    self.ocPresetStockBtn.tag = 0;
+    self.ocPresetBatteryBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(ocPresetClicked:)];
+    self.ocPresetBatteryBtn.tag = 1;
+    self.ocPresetBalancedBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(ocPresetClicked:)];
+    self.ocPresetBalancedBtn.tag = 2;
+    self.ocPreset60Btn = [NSButton buttonWithTitle:@"" target:self action:@selector(ocPresetClicked:)];
+    self.ocPreset60Btn.tag = 3;
+    self.ocPresetMaxBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(ocPresetClicked:)];
+    self.ocPresetMaxBtn.tag = 4;
+
+    NSStackView* presetsRow = [NSStackView stackViewWithViews:@[
+        self.ocPresetStockBtn, self.ocPresetBatteryBtn, self.ocPresetBalancedBtn,
+        self.ocPreset60Btn, self.ocPresetMaxBtn
+    ]];
+    presetsRow.spacing = 4.0;
+    presetsRow.translatesAutoresizingMaskIntoConstraints = NO;
+    for (NSButton* b in presetsRow.arrangedSubviews) {
+        b.controlSize = NSControlSizeSmall;
+        b.font = [NSFont systemFontOfSize:11.0];
+    }
+
+    self.ocHandheldLbl = [NSTextField labelWithString:@""];
+    self.ocChargingLbl = [NSTextField labelWithString:@""];
+    self.ocOfficialLbl = [NSTextField labelWithString:@""];
+    self.ocDockedLbl = [NSTextField labelWithString:@""];
+    for (NSTextField* l in @[self.ocHandheldLbl, self.ocChargingLbl, self.ocOfficialLbl, self.ocDockedLbl]) {
+        l.font = [NSFont systemFontOfSize:11.5];
+        l.translatesAutoresizingMaskIntoConstraints = NO;
+    }
+
+    self.ocHhCpu = [self makeClockPopup]; self.ocHhGpu = [self makeClockPopup]; self.ocHhMem = [self makeClockPopup];
+    self.ocChCpu = [self makeClockPopup]; self.ocChGpu = [self makeClockPopup]; self.ocChMem = [self makeClockPopup];
+    self.ocOfCpu = [self makeClockPopup]; self.ocOfGpu = [self makeClockPopup]; self.ocOfMem = [self makeClockPopup];
+    self.ocDkCpu = [self makeClockPopup]; self.ocDkGpu = [self makeClockPopup]; self.ocDkMem = [self makeClockPopup];
+
+    NSStackView* rowHh = [NSStackView stackViewWithViews:@[self.ocHhCpu, self.ocHhGpu, self.ocHhMem]];
+    NSStackView* rowCh = [NSStackView stackViewWithViews:@[self.ocChCpu, self.ocChGpu, self.ocChMem]];
+    NSStackView* rowOf = [NSStackView stackViewWithViews:@[self.ocOfCpu, self.ocOfGpu, self.ocOfMem]];
+    NSStackView* rowDk = [NSStackView stackViewWithViews:@[self.ocDkCpu, self.ocDkGpu, self.ocDkMem]];
+    for (NSStackView* r in @[rowHh, rowCh, rowOf, rowDk]) {
+        r.spacing = 6.0;
+        r.distribution = NSStackViewDistributionFillEqually;
+        r.translatesAutoresizingMaskIntoConstraints = NO;
+    }
+
+    self.ocWarningLabel = [NSTextField wrappingLabelWithString:@""];
+    self.ocWarningLabel.font = [NSFont systemFontOfSize:11.5];
+    self.ocWarningLabel.textColor = [NSColor systemOrangeColor];
+    self.ocWarningLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [detail addSubview:self.ocSelectedTitleLabel];
+    [detail addSubview:presetsRow];
+    [detail addSubview:self.ocHandheldLbl];
+    [detail addSubview:rowHh];
+    [detail addSubview:self.ocChargingLbl];
+    [detail addSubview:rowCh];
+    [detail addSubview:self.ocOfficialLbl];
+    [detail addSubview:rowOf];
+    [detail addSubview:self.ocDockedLbl];
+    [detail addSubview:rowDk];
+    [detail addSubview:self.ocWarningLabel];
+
+    [root addSubview:self.ocModelPopup];
+    [root addSubview:self.ocFilePopup];
+    [root addSubview:self.ocAddButton];
+    [root addSubview:self.ocDeleteButton];
+    [root addSubview:self.ocSaveButton];
+    [root addSubview:scroll];
+    [root addSubview:detail];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.ocModelPopup.topAnchor constraintEqualToAnchor:root.topAnchor constant:12.0],
+        [self.ocModelPopup.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+
+        [self.ocFilePopup.centerYAnchor constraintEqualToAnchor:self.ocModelPopup.centerYAnchor],
+        [self.ocFilePopup.leadingAnchor constraintEqualToAnchor:self.ocModelPopup.trailingAnchor constant:8.0],
+        [self.ocFilePopup.trailingAnchor constraintLessThanOrEqualToAnchor:self.ocAddButton.leadingAnchor constant:-8.0],
+
+        [self.ocSaveButton.centerYAnchor constraintEqualToAnchor:self.ocModelPopup.centerYAnchor],
+        [self.ocSaveButton.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+
+        [self.ocDeleteButton.centerYAnchor constraintEqualToAnchor:self.ocModelPopup.centerYAnchor],
+        [self.ocDeleteButton.trailingAnchor constraintEqualToAnchor:self.ocSaveButton.leadingAnchor constant:-6.0],
+
+        [self.ocAddButton.centerYAnchor constraintEqualToAnchor:self.ocModelPopup.centerYAnchor],
+        [self.ocAddButton.trailingAnchor constraintEqualToAnchor:self.ocDeleteButton.leadingAnchor constant:-6.0],
+
+        [scroll.topAnchor constraintEqualToAnchor:self.ocModelPopup.bottomAnchor constant:10.0],
+        [scroll.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:14.0],
+        [scroll.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-12.0],
+        [scroll.widthAnchor constraintEqualToConstant:340.0],
+
+        [detail.topAnchor constraintEqualToAnchor:scroll.topAnchor],
+        [detail.leadingAnchor constraintEqualToAnchor:scroll.trailingAnchor constant:14.0],
+        [detail.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-14.0],
+        [detail.bottomAnchor constraintEqualToAnchor:scroll.bottomAnchor],
+
+        [self.ocSelectedTitleLabel.topAnchor constraintEqualToAnchor:detail.topAnchor],
+        [self.ocSelectedTitleLabel.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [self.ocSelectedTitleLabel.trailingAnchor constraintEqualToAnchor:detail.trailingAnchor],
+
+        [presetsRow.topAnchor constraintEqualToAnchor:self.ocSelectedTitleLabel.bottomAnchor constant:8.0],
+        [presetsRow.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [presetsRow.trailingAnchor constraintLessThanOrEqualToAnchor:detail.trailingAnchor],
+
+        [self.ocHandheldLbl.topAnchor constraintEqualToAnchor:presetsRow.bottomAnchor constant:12.0],
+        [self.ocHandheldLbl.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowHh.topAnchor constraintEqualToAnchor:self.ocHandheldLbl.bottomAnchor constant:4.0],
+        [rowHh.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowHh.trailingAnchor constraintEqualToAnchor:detail.trailingAnchor],
+
+        [self.ocChargingLbl.topAnchor constraintEqualToAnchor:rowHh.bottomAnchor constant:10.0],
+        [self.ocChargingLbl.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowCh.topAnchor constraintEqualToAnchor:self.ocChargingLbl.bottomAnchor constant:4.0],
+        [rowCh.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowCh.trailingAnchor constraintEqualToAnchor:detail.trailingAnchor],
+
+        [self.ocOfficialLbl.topAnchor constraintEqualToAnchor:rowCh.bottomAnchor constant:10.0],
+        [self.ocOfficialLbl.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowOf.topAnchor constraintEqualToAnchor:self.ocOfficialLbl.bottomAnchor constant:4.0],
+        [rowOf.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowOf.trailingAnchor constraintEqualToAnchor:detail.trailingAnchor],
+
+        [self.ocDockedLbl.topAnchor constraintEqualToAnchor:rowOf.bottomAnchor constant:10.0],
+        [self.ocDockedLbl.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowDk.topAnchor constraintEqualToAnchor:self.ocDockedLbl.bottomAnchor constant:4.0],
+        [rowDk.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [rowDk.trailingAnchor constraintEqualToAnchor:detail.trailingAnchor],
+
+        [self.ocWarningLabel.topAnchor constraintEqualToAnchor:rowDk.bottomAnchor constant:12.0],
+        [self.ocWarningLabel.leadingAnchor constraintEqualToAnchor:detail.leadingAnchor],
+        [self.ocWarningLabel.trailingAnchor constraintEqualToAnchor:detail.trailingAnchor],
+    ]];
+}
+
+- (bool)currentOcExtended {
+    if (_selectedOcFileIdx < _ocFiles.size()) {
+        return _ocFiles[_selectedOcFileIdx].is_horizon_oc;
+    }
+    return false;
+}
+
+- (void)reloadOcUI {
+    if (!self.ocTable) return;
+
+    [self.ocFilePopup removeAllItems];
+    if (_ocFiles.empty()) {
+        [self.ocFilePopup addItemWithTitle:[self tr:"Конфиг не найден" en:"No config.ini found"]];
+        self.ocFilePopup.enabled = NO;
+    } else {
+        for (const auto& f : _ocFiles) {
+            [self.ocFilePopup addItemWithTitle:[NSString stringWithUTF8String:f.id.c_str()]];
+        }
+        if (_selectedOcFileIdx < _ocFiles.size()) {
+            [self.ocFilePopup selectItemAtIndex:static_cast<NSInteger>(_selectedOcFileIdx)];
+        }
+        self.ocFilePopup.enabled = YES;
+    }
+
+    BOOL hasCfg = _sd.valid() && !_ocFiles.empty() && !_busy;
+    self.ocAddButton.enabled = hasCfg;
+    self.ocSaveButton.enabled = hasCfg;
+
+    [self.ocTable reloadData];
+    [self syncOcControlsFromSelectedProfile];
+}
+
+- (void)syncOcControlsFromSelectedProfile {
+    if (!self.ocTable) return;
+    NSInteger row = self.ocTable.selectedRow;
+    BOOL valid = (row >= 0 && static_cast<size_t>(row) < _ocConfig.profiles.size());
+    self.ocDeleteButton.enabled = valid && !_busy;
+
+    bool ext = [self currentOcExtended];
+    bool dockOk = switchkit::model_supports_dock(_switchModel);
+
+    for (NSButton* b in @[self.ocPresetStockBtn, self.ocPresetBatteryBtn, self.ocPresetBalancedBtn,
+                          self.ocPreset60Btn, self.ocPresetMaxBtn]) {
+        b.enabled = valid && !_busy;
+    }
+    for (NSPopUpButton* p in @[self.ocHhCpu, self.ocHhGpu, self.ocHhMem,
+                               self.ocChCpu, self.ocChGpu, self.ocChMem,
+                               self.ocOfCpu, self.ocOfGpu, self.ocOfMem]) {
+        p.enabled = valid && !_busy;
+    }
+    for (NSPopUpButton* p in @[self.ocDkCpu, self.ocDkGpu, self.ocDkMem]) {
+        p.enabled = valid && !_busy && dockOk;
+    }
+
+    self.ocDockedLbl.stringValue = dockOk
+        ? [self tr:"Док (CPU / GPU / RAM):" en:"Docked (CPU / GPU / RAM):"]
+        : [self tr:"Док (недоступен на Lite):" en:"Docked (N/A on Lite):"];
+
+    if (!valid) {
+        self.ocSelectedTitleLabel.stringValue = _ocFiles.empty()
+            ? [self tr:"Подключи SD с sys-clk или horizon-oc" en:"Connect SD with sys-clk or horizon-oc"]
+            : [self tr:"Выбери профиль слева" en:"Select a profile on the left"];
+        self.ocWarningLabel.stringValue = @"";
+        return;
+    }
+
+    const switchkit::OcProfile& prof = _ocConfig.profiles[static_cast<size_t>(row)];
+    self.ocSelectedTitleLabel.stringValue = [NSString stringWithFormat:@"%s (%s)",
+                                             prof.display_name.c_str(), prof.tid.c_str()];
+
+    auto cpus = switchkit::cpu_clocks_for(_switchModel, ext);
+    auto gpus = switchkit::gpu_clocks_for(_switchModel, ext);
+    auto mems = switchkit::mem_clocks_for(_switchModel, ext);
+
+    [self fillPopup:self.ocHhCpu values:cpus selected:prof.handheld_cpu];
+    [self fillPopup:self.ocHhGpu values:gpus selected:prof.handheld_gpu];
+    [self fillPopup:self.ocHhMem values:mems selected:prof.handheld_mem];
+
+    [self fillPopup:self.ocChCpu values:cpus selected:prof.handheld_charging_cpu];
+    [self fillPopup:self.ocChGpu values:gpus selected:prof.handheld_charging_gpu];
+    [self fillPopup:self.ocChMem values:mems selected:prof.handheld_charging_mem];
+
+    [self fillPopup:self.ocOfCpu values:cpus selected:prof.handheld_charging_official_cpu];
+    [self fillPopup:self.ocOfGpu values:gpus selected:prof.handheld_charging_official_gpu];
+    [self fillPopup:self.ocOfMem values:mems selected:prof.handheld_charging_official_mem];
+
+    [self fillPopup:self.ocDkCpu values:cpus selected:prof.docked_cpu];
+    [self fillPopup:self.ocDkGpu values:gpus selected:prof.docked_gpu];
+    [self fillPopup:self.ocDkMem values:mems selected:prof.docked_mem];
+
+    std::string warn = switchkit::validate_profile_warning(_switchModel, prof, ext, _lang);
+    self.ocWarningLabel.stringValue = warn.empty() ? @"" : [NSString stringWithUTF8String:warn.c_str()];
+}
+
+- (void)ocModelChanged:(id)sender {
+    (void)sender;
+    NSInteger idx = self.ocModelPopup.indexOfSelectedItem;
+    if (idx >= 0 && idx <= 3) {
+        _switchModel = static_cast<switchkit::SwitchModel>(idx);
+        [[NSUserDefaults standardUserDefaults] setInteger:idx forKey:@"switchModel"];
+        [self syncOcControlsFromSelectedProfile];
+    }
+}
+
+- (void)ocFileChanged:(id)sender {
+    (void)sender;
+    NSInteger idx = self.ocFilePopup.indexOfSelectedItem;
+    if (idx < 0 || static_cast<size_t>(idx) >= _ocFiles.size()) return;
+    _selectedOcFileIdx = static_cast<size_t>(idx);
+    std::string path = _ocFiles[_selectedOcFileIdx].path;
+    dispatch_async(_workerQueue, ^{
+        std::string err;
+        switchkit::OcConfig cfg = switchkit::load_oc_config(path, self->_titleDb, err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_ocConfig = std::move(cfg);
+            [self reloadOcUI];
+        });
+    });
+}
+
+- (void)ocClockChanged:(id)sender {
+    (void)sender;
+    NSInteger row = self.ocTable.selectedRow;
+    if (row < 0 || static_cast<size_t>(row) >= _ocConfig.profiles.size()) return;
+    switchkit::OcProfile& p = _ocConfig.profiles[static_cast<size_t>(row)];
+
+    p.handheld_cpu = static_cast<int>(self.ocHhCpu.selectedItem.tag);
+    p.handheld_gpu = static_cast<int>(self.ocHhGpu.selectedItem.tag);
+    p.handheld_mem = static_cast<int>(self.ocHhMem.selectedItem.tag);
+
+    p.handheld_charging_cpu = static_cast<int>(self.ocChCpu.selectedItem.tag);
+    p.handheld_charging_gpu = static_cast<int>(self.ocChGpu.selectedItem.tag);
+    p.handheld_charging_mem = static_cast<int>(self.ocChMem.selectedItem.tag);
+
+    p.handheld_charging_official_cpu = static_cast<int>(self.ocOfCpu.selectedItem.tag);
+    p.handheld_charging_official_gpu = static_cast<int>(self.ocOfGpu.selectedItem.tag);
+    p.handheld_charging_official_mem = static_cast<int>(self.ocOfMem.selectedItem.tag);
+
+    if (switchkit::model_supports_dock(_switchModel)) {
+        p.docked_cpu = static_cast<int>(self.ocDkCpu.selectedItem.tag);
+        p.docked_gpu = static_cast<int>(self.ocDkGpu.selectedItem.tag);
+        p.docked_mem = static_cast<int>(self.ocDkMem.selectedItem.tag);
+    }
+
+    [self.ocTable reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(row)]
+                            columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 3)]];
+    std::string warn = switchkit::validate_profile_warning(_switchModel, p, [self currentOcExtended], _lang);
+    self.ocWarningLabel.stringValue = warn.empty() ? @"" : [NSString stringWithUTF8String:warn.c_str()];
+}
+
+- (void)ocPresetClicked:(NSButton*)sender {
+    NSInteger row = self.ocTable.selectedRow;
+    if (row < 0 || static_cast<size_t>(row) >= _ocConfig.profiles.size()) return;
+    switchkit::OcPreset preset = static_cast<switchkit::OcPreset>(sender.tag);
+    switchkit::OcProfile p = switchkit::make_preset(_switchModel, preset, [self currentOcExtended]);
+    p.tid = _ocConfig.profiles[static_cast<size_t>(row)].tid;
+    p.display_name = _ocConfig.profiles[static_cast<size_t>(row)].display_name;
+    _ocConfig.profiles[static_cast<size_t>(row)] = std::move(p);
+    [self.ocTable reloadDataForRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(row)]
+                            columnIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, 3)]];
+    [self syncOcControlsFromSelectedProfile];
+}
+
+- (void)ocAddProfile:(id)sender {
+    (void)sender;
+    NSAlert* alert = [[NSAlert alloc] init];
+    alert.messageText = [self tr:"Новый OC-профиль" en:"New OC Profile"];
+    alert.informativeText = [self tr:"Введи 16-значный Title ID (например 01009AA000FAA000):"
+                                  en:"Enter 16-hex Title ID (e.g. 01009AA000FAA000):"];
+    [alert addButtonWithTitle:[self tr:"Добавить" en:"Add"]];
+    [alert addButtonWithTitle:[self tr:"Отмена" en:"Cancel"]];
+
+    NSTextField* input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    input.placeholderString = @"01009AA000FAA000";
+    alert.accessoryView = input;
+
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    std::string tid = switchkit::upper_hex(input.stringValue.UTF8String);
+    if (!switchkit::is_valid_tid(tid)) {
+        self.ocWarningLabel.stringValue = [self tr:"Неверный Title ID (нужно 16 hex-символов)"
+                                                en:"Invalid Title ID (16 hex characters required)"];
+        return;
+    }
+
+    switchkit::OcProfile p = switchkit::make_preset(_switchModel, switchkit::OcPreset::Balanced, [self currentOcExtended]);
+    p.tid = tid;
+    std::string looked = _titleDb.lookup(tid);
+    p.display_name = looked.empty() ? tid : looked;
+    _ocConfig.profiles.push_back(std::move(p));
+    [self.ocTable reloadData];
+    NSInteger last = static_cast<NSInteger>(_ocConfig.profiles.size()) - 1;
+    if (last >= 0) {
+        [self.ocTable selectRowIndexes:[NSIndexSet indexSetWithIndex:static_cast<NSUInteger>(last)]
+                  byExtendingSelection:NO];
+    }
+    [self syncOcControlsFromSelectedProfile];
+}
+
+- (void)ocDeleteProfile:(id)sender {
+    (void)sender;
+    NSInteger row = self.ocTable.selectedRow;
+    if (row < 0 || static_cast<size_t>(row) >= _ocConfig.profiles.size()) return;
+    _ocConfig.profiles.erase(_ocConfig.profiles.begin() + row);
+    [self.ocTable reloadData];
+    [self syncOcControlsFromSelectedProfile];
+}
+
+- (void)ocSaveConfig:(id)sender {
+    (void)sender;
+    if (_selectedOcFileIdx >= _ocFiles.size() || _busy) return;
+    std::string path = _ocFiles[_selectedOcFileIdx].path;
+    switchkit::OcConfig cfgCopy = _ocConfig;
+    _busy = YES;
+    [self reloadOcUI];
+
+    dispatch_async(_workerQueue, ^{
+        std::string err;
+        bool ok = switchkit::save_oc_config(path, cfgCopy, err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_busy = NO;
+            self.ocWarningLabel.stringValue = ok
+                ? [self tr:"Конфиг сохранён на SD без ._* мусора." en:"Config saved to SD without ._* junk."]
+                : [NSString stringWithUTF8String:err.c_str()];
+            [self reloadOcUI];
+        });
+    });
+}
+
 - (NSInteger)numberOfRowsInTableView:(NSTableView*)tableView {
-    (void)tableView;
+    if (tableView == self.ocTable) {
+        return static_cast<NSInteger>(_ocConfig.profiles.size());
+    }
     return static_cast<NSInteger>(_mods.size());
 }
 
 - (NSView*)tableView:(NSTableView*)tableView viewForTableColumn:(NSTableColumn*)tableColumn row:(NSInteger)row {
+    if (tableView == self.ocTable) {
+        if (row < 0 || static_cast<size_t>(row) >= _ocConfig.profiles.size()) return nil;
+        const switchkit::OcProfile& p = _ocConfig.profiles[static_cast<size_t>(row)];
+        NSTextField* tf = [tableView makeViewWithIdentifier:@"octxt" owner:self];
+        if (!tf) {
+            tf = [NSTextField labelWithString:@""];
+            tf.identifier = @"octxt";
+            tf.lineBreakMode = NSLineBreakByTruncatingTail;
+            tf.font = [NSFont systemFontOfSize:11.5];
+        }
+        NSString* cid = tableColumn.identifier;
+        if ([cid isEqualToString:@"oc_game"]) {
+            tf.stringValue = [NSString stringWithUTF8String:p.display_name.c_str()];
+        } else if ([cid isEqualToString:@"oc_hh"]) {
+            tf.stringValue = (p.handheld_cpu || p.handheld_gpu)
+                ? [NSString stringWithFormat:@"%d/%d", p.handheld_cpu, p.handheld_gpu]
+                : @"—";
+        } else if ([cid isEqualToString:@"oc_dk"]) {
+            tf.stringValue = (p.docked_cpu || p.docked_gpu)
+                ? [NSString stringWithFormat:@"%d/%d", p.docked_cpu, p.docked_gpu]
+                : @"—";
+        }
+        return tf;
+    }
+
     if (row < 0 || static_cast<size_t>(row) >= _mods.size()) return nil;
     const switchkit::ModEntry& m = _mods[static_cast<size_t>(row)];
     NSString* colId = tableColumn.identifier;
@@ -931,7 +1487,11 @@ static void da_disk_callback(DADiskRef disk, void* context);
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification*)notification {
-    (void)notification;
+    NSTableView* tv = notification.object;
+    if (tv == self.ocTable) {
+        [self syncOcControlsFromSelectedProfile];
+        return;
+    }
     NSInteger row = self.modsTable.selectedRow;
     BOOL validRow = (_sd.valid() && row >= 0 && static_cast<size_t>(row) < _mods.size());
     self.revealButton.enabled = validRow && !_busy;
